@@ -70,14 +70,35 @@ def prepare(project: Path, output: Path) -> None:
         prepared.rename(output)
 
 
+def install_yam(output: Path) -> None:
+    """Build an isolated WebSocket controller with the YAM IK dependencies."""
+    env = os.environ.copy()
+    for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
+        env.pop(name, None)
+    extras = ["--extra", "xpolicylab", "--extra", "arx-x5-ik"]
+    subprocess.run(
+        ["uv", "sync", "--project", output, "--python", "3.11", "--locked", *extras],
+        env=env,
+        check=True,
+    )
+    probe = "import mink, quadprog; from manimux.runtime.measured_response import warm_policy"
+    subprocess.run([output / ".venv/bin/python", "-I", "-c", probe], check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("workbench/dependencies/manimux"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--yam", action="store_true", help="Install the Atlas controller and XR1 IK"
+    )
     args = parser.parse_args()
     project = Path(__file__).resolve().parents[1]
-    output = (project / args.output).resolve()
+    name = "yam-manimux" if args.yam else "manimux"
+    output = (project / (args.output or Path("workbench/dependencies") / name)).resolve()
     try:
         prepare(project, output)
+        if args.yam:
+            install_yam(output)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(output)

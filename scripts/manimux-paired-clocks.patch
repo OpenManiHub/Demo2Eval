@@ -13,6 +13,77 @@ index b89d271..7c97f69 100644
      values = {
          "output_dir": Path("data"),
          "max_control_steps": 500,
+diff --git a/manimux/embodiments/arm/yam/kinematics.py b/manimux/embodiments/arm/yam/kinematics.py
+index f2524d1..268884f 100644
+--- a/manimux/embodiments/arm/yam/kinematics.py
++++ b/manimux/embodiments/arm/yam/kinematics.py
+@@ -245,22 +245,6 @@ class YamKinematics:
+             self._limits = [mink.ConfigurationLimit(self.model)]
+         return self._limits
+
+-    def _get_solver(self) -> object:
+-        if self._solver is None:
+-            import tempfile
+-
+-            from i2rt.robots.kinematics import Kinematics
+-
+-            # i2rt's solver loads from a path; hand it the same spliced model.
+-            with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as handle:
+-                handle.write(self._xml)
+-                xml_path = handle.name
+-            try:
+-                self._solver = Kinematics(xml_path, EE_SITE)
+-            finally:
+-                Path(xml_path).unlink(missing_ok=True)
+-        return self._solver
+-
+     def ik(
+         self,
+         target_pose: FloatArray,
+@@ -276,20 +260,31 @@ class YamKinematics:
+         if target.shape != (4, 4) or not np.isfinite(target).all():
+             raise ValueError(f"target_pose must be a finite 4x4 transform, got {target.shape}")
+         init_qpos = self.robot_state_to_qpos(init_joints, gripper)
++        import mink
++
++        # i2rt 5d47b35 IK with the loaded MuJoCo model and no hardware drivers.
+         with self._lock:
+-            solver = self._get_solver()
+-            converged, qpos = solver.ik(  # type: ignore[attr-defined]
+-                target,
+-                site_name=EE_SITE,
+-                init_q=init_qpos,
+-                # Without limits the differential solver happily integrates past
+-                # the joint stops while chasing an unreachable target.
+-                limits=self._joint_limits(),
+-                pos_threshold=self._pos_threshold,
+-                ori_threshold=self._ori_threshold,
+-                max_iters=self._max_iters,
++            if self._solver is None:
++                self._solver = mink.Configuration(self.model)
++            state = self._solver
++            state.update(init_qpos)
++            task = mink.FrameTask(
++                frame_name=EE_SITE, frame_type="site", position_cost=1.0,
++                orientation_cost=1.0, lm_damping=1.0,
+             )
+-        joints = np.asarray(qpos, dtype=np.float64)[: self._num_arm_joints].copy()
++            task.set_target(mink.SE3.from_matrix(target))
++            converged = False
++            for _ in range(self._max_iters):
++                velocity = mink.solve_ik(
++                    state, [task], 0.01, "quadprog", damping=1e-4, limits=self._joint_limits(),
++                )
++                state.integrate_inplace(velocity, 0.01)
++                error = task.compute_error(state)
++                if (np.linalg.norm(error[:3]) <= self._pos_threshold
++                        and np.linalg.norm(error[3:]) <= self._ori_threshold):
++                    converged = True
++                    break
++            joints = state.q[:self._num_arm_joints].copy()
+         # mink's ConfigurationLimit still leaks ~1 mrad past a stop; clip so the
+         # commanded joints stay inside the same range SafetyGuard enforces.
+         return bool(converged), self.clip_arm_joints(joints)
 diff --git a/manimux/runtime/asyncsim.py b/manimux/runtime/asyncsim.py
 index c5973fc..ea6ad94 100644
 --- a/manimux/runtime/asyncsim.py
