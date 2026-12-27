@@ -110,3 +110,75 @@ def test_paired_timing_options_keep_existing_config_and_reject_mixed_semantics(t
         AsyncEvaluation(**settings, algorithm="async", audit_native_timing=True)
     with pytest.raises(ValidationError, match="zero simulated delay"):
         AsyncEvaluation(**settings, response_timing="synchronous_wait", camera_delay_s=0.02)
+
+
+def test_measured_clock_has_no_second_delay_or_continuous_audit(tmp_path):
+    settings = dict(source=tmp_path, controller_python=Path("python"), response_timing="measured")
+    assert AsyncEvaluation(**settings).uses_native_timing
+    for conflict in (
+        {"response_delay_s": 0.1},
+        {"response_delay_frames": 1},
+        {"audit_native_timing": True},
+    ):
+        with pytest.raises(ValidationError, match="Measured waiting"):
+            AsyncEvaluation(**settings, **conflict)
+
+
+def test_measured_delivery_preserves_each_wait_and_rounds_to_physics_tick():
+    from demo2eval.simulation.policy_timing import audit_measured
+
+    events = []
+    for seq, delay in enumerate([12_200_000, 18_900_000], 1):
+        start = seq * 100_000_000
+        events.extend(
+            [
+                dict(
+                    kind="measured_response_scheduled",
+                    request_seq=seq,
+                    request_simulation_ns=start,
+                    ready_simulation_ns=start + delay,
+                    request_wall_ns=start + 200,
+                    received_wall_ns=start + 200 + delay,
+                    simulation_before_wait_s=0.1,
+                    simulation_after_wait_s=0.1,
+                    measured_delay_ns=delay,
+                    response_delay_ns=delay,
+                ),
+                dict(
+                    kind="inference_submitted",
+                    request_seq=seq,
+                    request_time_ns=start,
+                    request_wall_ns=start + 200,
+                ),
+                dict(
+                    kind="virtual_response",
+                    request_seq=seq,
+                    timing_mode="measured",
+                    response_delay_ns=delay,
+                    simulation_finished_ns=start + delay + 100_000,
+                ),
+            ]
+        )
+
+    def check(rows):
+        return audit_measured({"audit": {"manimux_events": rows}}, 0.001)["accepted"]
+
+    assert check(events)
+    assert not check([*events, events[-1]])
+    assert not check(events[1:])
+    first = {"kind": "plan_committed", "request_seq": 1}
+    last = {"kind": "plan_committed", "request_seq": 2}
+    assert check([*events[:3], first, *events[3:], last])
+    assert check([*events[:-1], first])
+    assert not check([*events[:-1], last])
+    assert not check([*events[:-1], last, events[-1]])
+    assert not check([*events, last, last])
+    assert not check(events[:2] + events[3:])
+    assert not check([events[0], {**events[1], "request_wall_ns": 0}, *events[2:]])
+    for key, value in (
+        ("response_delay_ns", 0),
+        ("simulation_finished_ns", 218_899_999),
+        ("simulation_finished_ns", 220_000_000),
+    ):
+        assert not check([*events[:-1], {**events[-1], key: value}])
+    assert not check([{**events[0], "simulation_after_wait_s": 0.2}, *events[1:]])
