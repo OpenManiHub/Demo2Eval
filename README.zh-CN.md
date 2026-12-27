@@ -63,6 +63,15 @@ uv run --no-sync demo2eval init "$RECORDING" \
 2. [检查并改进场景](docs/refinement.zh-CN.md) · 对照原片和接触记录，选定版本后[核验重放](docs/start.zh-CN.md#verdict)。
 3. [评测策略](docs/guide.zh-CN.md#运行闭环策略) · 在同一场景和初态下，分别运行同步与异步评测。
 
+## YAM 仿真与真机成功率的一致性
+
+| 仿真模式 | MAE（百分点） ↓ | Pearson r ↑ | Spearman ρ ↑ | MMRV ↓ |
+| :--- | ---: | ---: | ---: | ---: |
+| 同步 | 11.44 | 0.885 | 0.804 | 0.133 |
+| 异步 | **8.64** | **0.932** | **0.957** | **0.040** |
+
+![五项 YAM 任务的真机与仿真成功率散点图。同步仿真 Pearson r 为 0.885，异步仿真为 0.932。](docs/media/yam-agreement.png)
+
 ## 引用
 
 ```bibtex

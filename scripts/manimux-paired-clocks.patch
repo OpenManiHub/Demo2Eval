@@ -13,15 +13,86 @@ index b89d271..7c97f69 100644
      values = {
          "output_dir": Path("data"),
          "max_control_steps": 500,
+diff --git a/manimux/embodiments/arm/yam/kinematics.py b/manimux/embodiments/arm/yam/kinematics.py
+index f2524d1..268884f 100644
+--- a/manimux/embodiments/arm/yam/kinematics.py
++++ b/manimux/embodiments/arm/yam/kinematics.py
+@@ -245,22 +245,6 @@ class YamKinematics:
+             self._limits = [mink.ConfigurationLimit(self.model)]
+         return self._limits
+
+-    def _get_solver(self) -> object:
+-        if self._solver is None:
+-            import tempfile
+-
+-            from i2rt.robots.kinematics import Kinematics
+-
+-            # i2rt's solver loads from a path; hand it the same spliced model.
+-            with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as handle:
+-                handle.write(self._xml)
+-                xml_path = handle.name
+-            try:
+-                self._solver = Kinematics(xml_path, EE_SITE)
+-            finally:
+-                Path(xml_path).unlink(missing_ok=True)
+-        return self._solver
+-
+     def ik(
+         self,
+         target_pose: FloatArray,
+@@ -276,20 +260,31 @@ class YamKinematics:
+         if target.shape != (4, 4) or not np.isfinite(target).all():
+             raise ValueError(f"target_pose must be a finite 4x4 transform, got {target.shape}")
+         init_qpos = self.robot_state_to_qpos(init_joints, gripper)
++        import mink
++
++        # i2rt 5d47b35 IK with the loaded MuJoCo model and no hardware drivers.
+         with self._lock:
+-            solver = self._get_solver()
+-            converged, qpos = solver.ik(  # type: ignore[attr-defined]
+-                target,
+-                site_name=EE_SITE,
+-                init_q=init_qpos,
+-                # Without limits the differential solver happily integrates past
+-                # the joint stops while chasing an unreachable target.
+-                limits=self._joint_limits(),
+-                pos_threshold=self._pos_threshold,
+-                ori_threshold=self._ori_threshold,
+-                max_iters=self._max_iters,
++            if self._solver is None:
++                self._solver = mink.Configuration(self.model)
++            state = self._solver
++            state.update(init_qpos)
++            task = mink.FrameTask(
++                frame_name=EE_SITE, frame_type="site", position_cost=1.0,
++                orientation_cost=1.0, lm_damping=1.0,
+             )
+-        joints = np.asarray(qpos, dtype=np.float64)[: self._num_arm_joints].copy()
++            task.set_target(mink.SE3.from_matrix(target))
++            converged = False
++            for _ in range(self._max_iters):
++                velocity = mink.solve_ik(
++                    state, [task], 0.01, "quadprog", damping=1e-4, limits=self._joint_limits(),
++                )
++                state.integrate_inplace(velocity, 0.01)
++                error = task.compute_error(state)
++                if (np.linalg.norm(error[:3]) <= self._pos_threshold
++                        and np.linalg.norm(error[3:]) <= self._ori_threshold):
++                    converged = True
++                    break
++            joints = state.q[:self._num_arm_joints].copy()
+         # mink's ConfigurationLimit still leaks ~1 mrad past a stop; clip so the
+         # commanded joints stay inside the same range SafetyGuard enforces.
+         return bool(converged), self.clip_arm_joints(joints)
 diff --git a/manimux/runtime/asyncsim.py b/manimux/runtime/asyncsim.py
-index c5973fc..a2df1c8 100644
+index c5973fc..ea6ad94 100644
 --- a/manimux/runtime/asyncsim.py
 +++ b/manimux/runtime/asyncsim.py
 @@ -44,6 +44,8 @@ from manimux.types import (
  class AsyncSimRuntime:
      """Own one AsyncSim session, one timeline, and one canonical command stream."""
 
-+    response_modes = frozenset({"fixed", "synchronous_wait"})
++    response_modes = frozenset({"fixed", "measured", "synchronous_wait"})
 +
      def __init__(
          self, config: dict, *, client: Any = None, clock: Clock | None = None, worker: Any = None,
@@ -33,8 +104,8 @@ index c5973fc..a2df1c8 100644
 +        self._response_timing = options.get("simulation_response_timing", "fixed")
 +        if self._response_timing not in self.response_modes:
 +            raise ValueError("unsupported simulation_response_timing")
-+        if self._response_timing == "synchronous_wait" and virtual_delay != 0:
-+            raise ValueError("synchronous_wait requires zero simulation response delay")
++        if self._response_timing != "fixed" and virtual_delay != 0:
++            raise ValueError(f"{self._response_timing} requires zero simulation response delay")
          if virtual_delay is not None and (
              not math.isfinite(float(virtual_delay)) or float(virtual_delay) < 0 or self._multi_inflight
          ):
@@ -51,6 +122,15 @@ index c5973fc..a2df1c8 100644
          self.client = client or AsyncSimClient(
              options["endpoint"],
              timeout_s=options.get("rpc_timeout_s", 10.0),
+@@ -445,7 +460,7 @@ class AsyncSimRuntime:
+         last_deadline = 0
+         in_flight = False
+         pending_requests: dict[int, tuple[int, int, RobotState]] = {}
+-        delivery_times: dict[int, int] = {}
++        delivery_times: dict[int, tuple[int, int]] = {}
+         buffered_response: InferenceResponse | None = None
+         max_pending_requests = (
+             max(2, math.ceil(
 @@ -471,13 +486,28 @@ class AsyncSimRuntime:
                      break
                  if timeout_s is not None and time.monotonic() - started_wall > timeout_s:
@@ -81,8 +161,12 @@ index c5973fc..a2df1c8 100644
 
              def control_origin_ns() -> int:
                  if self._control_period_alignment == "plan":
-@@ -496,6 +526,12 @@ class AsyncSimRuntime:
-                         due_ns = min(delivery_times.values()) - self._timeline_origin_ns
+@@ -493,9 +523,15 @@ class AsyncSimRuntime:
+                     sim_ns = round(health_now["episode"]["sim_ts"]*1e9)
+                     next_ns = (sim_ns // self.dt_ns + 1)*self.dt_ns
+                     if delivery_times:
+-                        due_ns = min(delivery_times.values()) - self._timeline_origin_ns
++                        due_ns = min(delivery_times.values())[0] - self._timeline_origin_ns
                          due_ns = ((due_ns + physics_ns-1)//physics_ns)*physics_ns
                          if due_ns <= sim_ns and buffered_response is None:
 +                            buffered_response = worker.poll()
@@ -110,29 +194,40 @@ index c5973fc..a2df1c8 100644
                  try:
                      worker.submit_latest(prepared)
                  except AsyncSimRemoteError as exc:
-@@ -596,6 +634,13 @@ class AsyncSimRuntime:
+@@ -595,7 +633,20 @@ class AsyncSimRuntime:
+                         return False
                      raise
                  if self._virtual_delay_ns is not None:
-                     delivery_times[prepared.request_seq] = now_ns + self._virtual_delay_ns
-+                    if self._response_timing == "synchronous_wait":
-+                        from manimux.runtime.simulation_timing import wait_synchronous_response
+-                    delivery_times[prepared.request_seq] = now_ns + self._virtual_delay_ns
++                    delay_ns = self._virtual_delay_ns
++                    if self._response_timing != "fixed":
++                        from manimux.runtime.measured_response import await_simulation_response
 +
-+                        buffered_response, wait_event = wait_synchronous_response(
-+                            worker, self.clock, self.client, prepared, request_wall_ns,
++                        buffered_response, delay_ns, wait_event = await_simulation_response(
++                            worker, self.clock, self.client, request_wall_ns,
++                            self.config["policy"]["timeout_s"], now_ns, self._response_timing,
 +                        )
++                        if (buffered_response.session_id, buffered_response.request_seq) != (
++                            prepared.session_id, prepared.request_seq
++                        ):
++                            raise RuntimeError("policy response identity mismatch")
 +                        events.append(wait_event)
++                    delivery_times[prepared.request_seq] = (now_ns + delay_ns, delay_ns)
                  self.scheduler.on_submitted(now_ns)
                  request_seq = prepared.request_seq
                  last_submitted = request_seq
-@@ -616,6 +661,7 @@ class AsyncSimRuntime:
+@@ -616,6 +667,10 @@ class AsyncSimRuntime:
                  in_flight = True
                  events.append({"kind": "inference_submitted", "request_seq": request_seq,
                                 "request_time_ns": now_ns,
 +                               "request_wall_ns": request_wall_ns,
++                               **({"policy_snapshot_id": len(self._snapshot_audit) - 1,
++                                   "request_simulation_s": (now_ns - self._timeline_origin_ns) * 1e-9}
++                                  if self._simulation_timeline else {}),
                                 **({"execution_before_inference": deepcopy(health["action_chunk"]),
                                     "input_snapshot_ts": self._last_wire_snapshot["sim_ts"]}
                                    if self._native_execution is not None else {}),
-@@ -662,6 +708,10 @@ class AsyncSimRuntime:
+@@ -662,6 +717,10 @@ class AsyncSimRuntime:
                      continue
                  observation = self.observe(include_vision=not self._inference_only_vision)
                  now_ns = self._timeline_now_ns if self._simulation_timeline else self.clock.now_ns()
@@ -143,26 +238,46 @@ index c5973fc..a2df1c8 100644
                  if self._simulation_timeline and not self._native_chunk_execution:
                      origin_ns = control_origin_ns()
                      if origin_ns != last_control_origin:
-@@ -736,7 +786,8 @@ class AsyncSimRuntime:
+@@ -681,8 +740,8 @@ class AsyncSimRuntime:
+                 else:
+                     if buffered_response is None:
+                         buffered_response = worker.poll()
+-                    ready_ns = None if buffered_response is None else delivery_times.get(buffered_response.request_seq)
+-                    response = buffered_response if ready_ns is not None and now_ns >= ready_ns else None
++                    scheduled = None if buffered_response is None else delivery_times.get(buffered_response.request_seq)
++                    response = buffered_response if scheduled and now_ns >= scheduled[0] else None
+                     if response is not None:
+                         buffered_response = None
+                 chunk = None
+@@ -729,14 +788,15 @@ class AsyncSimRuntime:
+                                        "reason": invalid_reason})
+                     else:
+                         if self._virtual_delay_ns is not None:
+-                            ready_ns = delivery_times.pop(response.request_seq)
++                            ready_ns, delay_ns = delivery_times.pop(response.request_seq)
+                             assert self._timeline_origin_ns is not None
+                             ready_sim = ready_ns-self._timeline_origin_ns
+                             ready_ns = self._timeline_origin_ns + ((ready_sim+physics_ns-1)//physics_ns)*physics_ns
                              events.append({"kind": "virtual_response", "request_seq": response.request_seq,
                                             "wall_finished_ns": response.finished_time_ns,
                                             "simulation_finished_ns": ready_ns,
 -                                           "response_delay_ns": self._virtual_delay_ns})
-+                                           "response_delay_ns": self._virtual_delay_ns,
++                                           "response_delay_ns": delay_ns,
 +                                           "timing_mode": self._response_timing})
                              response = replace(response, finished_time_ns=ready_ns)
                          try:
                              chunk = self.adapter.decode_action(
-diff --git a/manimux/runtime/simulation_timing.py b/manimux/runtime/simulation_timing.py
+diff --git a/manimux/runtime/measured_response.py b/manimux/runtime/measured_response.py
 new file mode 100644
-index 0000000..1f1e78b
+index 0000000..127ca62
 --- /dev/null
-+++ b/manimux/runtime/simulation_timing.py
-@@ -0,0 +1,65 @@
-+"""Wait for sync policy replies and warm the policy without advancing simulation."""
++++ b/manimux/runtime/measured_response.py
+@@ -0,0 +1,98 @@
++"""Paused response scheduling and isolated policy warmup."""
 +
 +from __future__ import annotations
 +
++import math
 +from dataclasses import replace
 +
 +from manimux.policy_adapter import build_policy_adapter
@@ -170,29 +285,59 @@ index 0000000..1f1e78b
 +from manimux.runtime.warmup import PolicyWarmup
 +
 +
-+def wait_synchronous_response(worker, clock, client, request, request_wall_ns):
++def await_simulation_response(worker, clock, client, started_ns, timeout_s, simulation_ns, mode):
++    if mode not in {"measured", "synchronous_wait"}:
++        raise ValueError("expected measured or synchronous_wait")
++    if not math.isfinite(timeout_s) or timeout_s <= 0:
++        raise ValueError("expected a positive policy timeout")
 +    before = client.health()["episode"]["sim_ts"]
-+    response = worker.poll()
-+    while response is None:
-+        now = clock.now_ns()
-+        if not worker.is_alive or now >= request.deadline_ns:
-+            raise TimeoutError("policy did not return before the synchronous request deadline")
-+        clock.sleep_until_ns(min(now + 1_000_000, request.deadline_ns))
++    deadline = started_ns + round(timeout_s * 1e9)
++    while True:
 +        response = worker.poll()
++        received = clock.now_ns()
++        if received > deadline:
++            raise TimeoutError("policy response deadline exceeded")
++        if response is not None:
++            break
++        if not worker.is_alive:
++            raise RuntimeError("policy worker stopped during inference")
++        if received == deadline:
++            raise TimeoutError("policy response deadline exceeded")
++        clock.sleep_until_ns(min(received + 1_000_000, deadline))
 +
 +    after = client.health()["episode"]["sim_ts"]
 +    if before != after:
-+        raise RuntimeError("simulation advanced during the synchronous inference wait")
-+    if (response.session_id, response.request_seq) != (request.session_id, request.request_seq):
-+        raise RuntimeError("synchronous policy response identity mismatch")
-+    return response, {
-+        "kind": "synchronous_inference_wait", "request_seq": request.request_seq,
-+        "simulation_before_wait_s": before, "simulation_after_wait_s": after,
-+        "measured_delay_ns": clock.now_ns() - request_wall_ns, "response_delay_ns": 0,
++        raise RuntimeError("simulation advanced during a paused policy request")
++    elapsed = received - started_ns
++    if elapsed < 0:
++        raise RuntimeError("policy clock moved backwards")
++    delay = elapsed if mode == "measured" else 0
++    return response, delay, {
++        "kind": "measured_response_scheduled" if mode == "measured" else "synchronous_inference_wait",
++        "request_seq": response.request_seq,
++        "request_simulation_ns": simulation_ns,
++        "ready_simulation_ns": simulation_ns + delay,
++        "request_wall_ns": started_ns,
++        "received_wall_ns": received,
++        "measured_delay_ns": elapsed,
++        "response_delay_ns": delay,
++        "worker_inference_ms": response.inference_ms,
++        "simulation_before_wait_s": before,
++        "simulation_after_wait_s": after,
 +    }
 +
 +
-+def warm_policy(runtime, worker, count):
++def wait_synchronous_response(worker, clock, client, request, request_wall_ns):
++    response, _, event = await_simulation_response(
++        worker, clock, client, request_wall_ns,
++        (request.deadline_ns - request_wall_ns) / 1e9, 0, "synchronous_wait",
++    )
++    if (response.session_id, response.request_seq) != (request.session_id, request.request_seq):
++        raise RuntimeError("synchronous policy response identity mismatch")
++    return response, event
++
++
++def warm_policy(runtime, worker, count=3):
 +    config = runtime.config
 +    adapter = build_policy_adapter(
 +        config["robot"], config["policy"], motion_limits=config["executor"]["motion_limits"],
@@ -212,8 +357,10 @@ index 0000000..1f1e78b
 +            raise TimeoutError("simulation policy warmup exceeded the startup timeout")
 +        snapshot = runtime.observe()
 +        snapshot = replace(snapshot, state=replace(snapshot.state, monotonic_ns=now))
-+        warmup.advance(paused=warmup.completed_requests < count, snapshot=snapshot)
-+        if warmup.phase == "error":
++        # A completed call may submit its successor on the same tick.
++        sent = warmup.completed_requests + int(warmup._pending is not None)
++        warmup.advance(paused=sent < count, snapshot=snapshot)
++        if warmup.error or warmup.phase == "error":
 +            raise RuntimeError(warmup.error)
 +        clock.sleep_until_ns(min(clock.now_ns() + 1_000_000, deadline))
 +    after = runtime.client.health()["episode"]["sim_ts"]
@@ -224,8 +371,19 @@ index 0000000..1f1e78b
 +        "events": warmup.take_events(), "simulation_time_before_s": before,
 +        "simulation_time_after_s": after,
 +    }
+diff --git a/manimux/runtime/simulation_timing.py b/manimux/runtime/simulation_timing.py
+new file mode 100644
+index 0000000..95744f4
+--- /dev/null
++++ b/manimux/runtime/simulation_timing.py
+@@ -0,0 +1,5 @@
++"""Paired-clock API shared with the Atlas controller."""
++
++from manimux.runtime.measured_response import wait_synchronous_response, warm_policy
++
++__all__ = ["wait_synchronous_response", "warm_policy"]
 diff --git a/tests/unit/test_asyncsim_runtime.py b/tests/unit/test_asyncsim_runtime.py
-index a5bcb11..11097d3 100644
+index a5bcb11..a6572f9 100644
 --- a/tests/unit/test_asyncsim_runtime.py
 +++ b/tests/unit/test_asyncsim_runtime.py
 @@ -4,10 +4,12 @@ import time
@@ -241,7 +399,7 @@ index a5bcb11..11097d3 100644
 
  from manimux.cli import load_config
  from manimux.embodiments.asyncsim import AsyncSimRobot, AsyncSimSensor
-@@ -210,6 +212,20 @@ def config():
+@@ -210,6 +212,62 @@ def config():
 
 
  class AsyncSimRuntimeTests(unittest.TestCase):
@@ -250,7 +408,7 @@ index a5bcb11..11097d3 100644
 +
 +        sim, clock = FakeAsyncSim(), FixedClock()
 +        request = SimpleNamespace(session_id="paired", request_seq=1, deadline_ns=1_010_000_000)
-+        response = SimpleNamespace(session_id=request.session_id, request_seq=request.request_seq)
++        response = SimpleNamespace(session_id=request.session_id, request_seq=request.request_seq, inference_ms=1.0)
 +        replies = iter((None, None, response))
 +        worker = SimpleNamespace(is_alive=True, poll=lambda: next(replies))
 +        result, receipt = wait_synchronous_response(worker, clock, sim, request, clock.now_ns())
@@ -259,10 +417,52 @@ index a5bcb11..11097d3 100644
 +        self.assertEqual(receipt["response_delay_ns"], 0)
 +        self.assertEqual(receipt["measured_delay_ns"], 2_000_000)
 +
++    def test_measured_wait_records_wall_delay_on_simulation_timeline(self):
++        from manimux.runtime.measured_response import await_simulation_response
++
++        clock = FixedClock()
++        sim = FakeAsyncSim()
++        reply = SimpleNamespace(request_seq=7, inference_ms=1.5)
++        replies = iter((None, None, reply))
++        worker = SimpleNamespace(is_alive=True, poll=lambda: next(replies))
++        start = clock.now_ns()
++        received, delay, event = await_simulation_response(
++            worker, clock, sim, start, 1.0, 40_000_000, "measured",
++        )
++        self.assertIs(received, reply)
++        self.assertEqual(delay, 2_000_000)
++        self.assertEqual(event["kind"], "measured_response_scheduled")
++        self.assertEqual(event["request_seq"], 7)
++        self.assertEqual(event["worker_inference_ms"], 1.5)
++        self.assertEqual(event["received_wall_ns"] - event["request_wall_ns"], delay)
++        self.assertEqual(event["ready_simulation_ns"], 42_000_000)
++        self.assertEqual(event["measured_delay_ns"], delay)
++        self.assertEqual(event["response_delay_ns"], delay)
++        self.assertEqual(sim.sim_ts, 0.0)
++
++    def test_measured_wait_rejects_expiry_and_clock_motion(self):
++        from manimux.runtime.measured_response import await_simulation_response
++
++        sim, clock = FakeAsyncSim(), FixedClock()
++        worker = SimpleNamespace(is_alive=True, poll=lambda: None)
++        args = (worker, clock, sim, clock.now_ns(), 0.002, 0)
++        with self.assertRaises(TimeoutError):
++            await_simulation_response(*args, "measured")
++        with self.assertRaises(ValueError):
++            await_simulation_response(*args, "fixed")
++
++        def advance():
++            sim.sim_ts += 0.01
++            return SimpleNamespace(request_seq=1, inference_ms=0.2)
++
++        worker.poll = advance
++        with self.assertRaisesRegex(RuntimeError, "simulation advanced"):
++            await_simulation_response(*args, "measured")
++
      def test_retired_environment_slot_is_rejected(self):
          configured = config()
          configured["robot"]["options"]["env_index"] = 1
-@@ -1166,16 +1182,26 @@ class AsyncSimRuntimeTests(unittest.TestCase):
+@@ -1166,16 +1224,26 @@ class AsyncSimRuntimeTests(unittest.TestCase):
      def test_pi05_station_resolves_read_only_robodojo_checkpoint(self):
          base = Path(__file__).resolve().parents[2]
          source = base / "manimux/configs/experiments/asyncsim/robodojo_pi05_insert_key.yaml"

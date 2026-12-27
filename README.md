@@ -63,6 +63,15 @@ Check joint order and camera timestamps in `workbench/draft/intake.json`. Fill i
 2. [Refine the scene](docs/refinement.md) · Compare the recording with the contact traces, then [verify the selected replay](docs/start.md#verdict).
 3. [Evaluate a policy](docs/guide.md#run-a-closed-loop-policy) · Run synchronous and asynchronous trials with the same scene and reset.
 
+## YAM sim-to-real agreement
+
+| Simulation | MAE (pp) ↓ | Pearson r ↑ | Spearman ρ ↑ | MMRV ↓ |
+| :--- | ---: | ---: | ---: | ---: |
+| Sync | 11.44 | 0.885 | 0.804 | 0.133 |
+| Async | **8.64** | **0.932** | **0.957** | **0.040** |
+
+![Real and simulated success rates across five YAM tasks. Pearson r = 0.885 for sync and 0.932 for async.](docs/media/yam-agreement.png)
+
 ## Citation
 
 ```bibtex

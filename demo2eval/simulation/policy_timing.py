@@ -92,6 +92,64 @@ class RequestAudit:
             )
 
 
+def audit_measured(result, physics_dt_s):
+    """Match each paused request to its scheduled reply and the next physics tick."""
+    events = result["audit"]["manimux_events"]
+    requests = {}
+    schedules = {}
+    deliveries, commits = set(), set()
+    tick_ns = round(physics_dt_s * 1e9)
+    valid = True
+    for event in events:
+        kind = event["kind"]
+        if kind == "inference_submitted":
+            seq = event["request_seq"]
+            valid &= seq not in requests
+            requests[seq] = (event["request_time_ns"], event["request_wall_ns"])
+        elif kind == "measured_response_scheduled":
+            seq = event["request_seq"]
+            delay = event["measured_delay_ns"]
+            valid &= (
+                seq not in schedules
+                and event["simulation_before_wait_s"] == event["simulation_after_wait_s"]
+                and event["received_wall_ns"] - event["request_wall_ns"] == delay > 0
+                and event["ready_simulation_ns"] - event["request_simulation_ns"] == delay
+                and event["response_delay_ns"] == delay
+            )
+            schedules[seq] = event
+        elif kind == "virtual_response":
+            seq = event["request_seq"]
+            schedule = schedules.get(seq)
+            valid &= (
+                seq in requests
+                and seq not in deliveries
+                and schedule is not None
+                and event["timing_mode"] == "measured"
+                and event["response_delay_ns"] == schedule["measured_delay_ns"]
+                and 0 <= event["simulation_finished_ns"] - schedule["ready_simulation_ns"] < tick_ns
+            )
+            deliveries.add(seq)
+        elif kind == "plan_committed":
+            seq = event["request_seq"]
+            valid &= seq in deliveries and seq not in commits
+            commits.add(seq)
+        elif kind == "synchronous_inference_wait":
+            valid = False
+
+    # The controller can record the schedule before the submission receipt.
+    valid &= requests == {
+        seq: (e["request_simulation_ns"], e["request_wall_ns"]) for seq, e in schedules.items()
+    }
+    # Only the last request can still be in flight at episode termination.
+    pending = requests.keys() - deliveries
+    valid &= not pending or pending == {next(reversed(requests))}
+    return {
+        "accepted": bool(valid and deliveries),
+        "requests": len(requests),
+        "delivered": len(deliveries),
+    }
+
+
 def audit_synchronous(result):
     events = result["audit"]["manimux_events"]
     waits = {e["request_seq"]: e for e in events if e["kind"] == "synchronous_inference_wait"}

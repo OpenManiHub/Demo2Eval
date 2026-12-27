@@ -37,7 +37,7 @@ class AsyncEvaluation(Contract):
     controller_python: Path
     manimux_source: Path | None = None
     algorithm: Literal["serial", "async", "rtc"] = "serial"
-    response_timing: Literal["fixed", "synchronous_wait"] = "fixed"
+    response_timing: Literal["fixed", "measured", "synchronous_wait"] = "fixed"
     response_delay_frames: Literal[0, 1] = 0
     response_delay_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     camera_delay_frames: Literal[0, 1] = 0
@@ -94,6 +94,10 @@ class AsyncEvaluation(Contract):
             raise ValueError("the AsyncSim bridge supports only Direct and Smooth executors")
         if len(set(self.contact_subjects)) != len(self.contact_subjects):
             raise ValueError("contact subjects must be unique body identities")
+        if self.response_timing == "measured" and (
+            self.response_seconds(1.0) or self.audit_native_timing
+        ):
+            raise ValueError("Measured waiting excludes fixed delay and continuous timing audit")
         if self.uses_native_timing and (
             self.algorithm != "serial" or self.executor.get("type", "direct") != "direct"
         ):
@@ -109,7 +113,7 @@ class AsyncEvaluation(Contract):
 
     @property
     def uses_native_timing(self) -> bool:
-        return self.audit_native_timing or self.response_timing == "synchronous_wait"
+        return self.audit_native_timing or self.response_timing != "fixed"
 
     def response_seconds(self, policy_hz: float) -> float:
         return (
@@ -621,6 +625,7 @@ def evaluate(
         CameraDelivery,
         PhysicalStepIntervals,
         audit_continuous,
+        audit_measured,
         audit_synchronous,
         install_capture_phases,
     )
@@ -972,10 +977,18 @@ def evaluate(
             ),
             "command_delay_s": settings.command_seconds(endpoint.control_hz),
             "delay_scope": (
-                "Independent capture-to-available, controlled inference response and "
+                "Measured wall duration scheduled on the simulation clock."
+                if settings.response_timing == "measured"
+                else "Independent capture-to-available, controlled inference response and "
                 "issued-to-applied command delays; wall inference cost separate."
             ),
         }
+        if settings.response_timing == "measured":
+            delivery = audit_measured(result, spec.physics_dt_s)
+            timing.update(
+                response_delay_s=None, response_delay_frames=None, inference_delivery=delivery
+            )
+            timing["accepted"] &= delivery["accepted"]
         files = []
         for index, name in enumerate(native_names):
             matches = [
