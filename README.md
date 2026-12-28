@@ -7,21 +7,21 @@
   <sub>* Equal contribution. Listing order is random.　 †&nbsp;Corresponding&nbsp;authors.</sub>
 </p>
 
-<p align="center"><a href="https://sii-liulab.github.io/Demo2Eval/">Project</a> &nbsp;·&nbsp; <a href="https://arxiv.org/abs/2612.33436">Paper</a> &nbsp;·&nbsp; <a href="https://sii-liulab.github.io/Demo2Eval/media/video/feature-film.mp4">▶ Film</a> &nbsp;·&nbsp; <a href="https://huggingface.co/datasets/YiyangJin/Demo2Eval">Hugging Face</a> &nbsp;·&nbsp; <a href="docs/start.md">Guide</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><a href="https://openmanihub.github.io/Demo2Eval/">Project</a> &nbsp;·&nbsp; <a href="https://arxiv.org/abs/2612.33436">Paper</a> &nbsp;·&nbsp; <a href="https://openmanihub.github.io/Demo2Eval/media/video/feature-film.mp4">▶ Film</a> &nbsp;·&nbsp; <a href="https://huggingface.co/datasets/YiyangJin/Demo2Eval">Hugging Face</a> &nbsp;·&nbsp; <a href="docs/start.md">Guide</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://sii-liulab.github.io/Demo2Eval/#reconstruction"><img width="72%" src="website/public/media/build/replay.webp" alt="A reconstructed YAM workcell with two arms, four bottles and the recorded paths to the bucket"></a>
+  <a href="https://openmanihub.github.io/Demo2Eval/#reconstruction"><img width="72%" src="website/public/media/build/replay.webp" alt="A reconstructed YAM workcell with two arms, four bottles and the recorded paths to the bucket"></a>
 </p>
 
-Demo2Eval reconstructs an interactive Isaac Sim task from one robot demonstration. [Replay the recorded motion](https://sii-liulab.github.io/Demo2Eval/#reconstruction) to check contact, then evaluate a policy in the same scene under synchronous and asynchronous execution.
+Demo2Eval reconstructs an interactive Isaac Sim task from one robot demonstration. [Replay the recorded motion](https://openmanihub.github.io/Demo2Eval/#reconstruction) to check contact, then evaluate a policy in the same scene under synchronous and asynchronous execution.
 
 Our dataset on [Hugging Face](https://huggingface.co/datasets/YiyangJin/Demo2Eval) includes real-world demonstrations, layouts, and reconstructed scenes for five YAM tasks. Use the same layouts to compare policy checkpoints. The full set of post-training demonstrations is coming soon.
 
 <table>
   <tr>
-    <td align="center" width="33%"><a href="https://sii-liulab.github.io/Demo2Eval/media/video/scale.mp4"><img width="100%" src="website/public/media/editorial/scale-small.webp" alt="A robot demonstration with four simulated tasks"><br><strong>Real robot trials</strong></a></td>
-    <td align="center" width="33%"><a href="https://sii-liulab.github.io/Demo2Eval/media/video/reconstruction.mp4"><img width="100%" src="website/public/media/editorial/reconstruction-small.webp" alt="Reconstructed bottle scene and arm trajectories"><br><strong>Scene reconstruction</strong></a></td>
-    <td align="center" width="33%"><a href="https://sii-liulab.github.io/Demo2Eval/media/video/timing.mp4"><img width="100%" src="website/public/media/editorial/timing-small.webp" alt="The same conveyor task on the robot and in simulation"><br><strong>Policy timing</strong></a></td>
+    <td align="center" width="33%"><a href="https://openmanihub.github.io/Demo2Eval/media/video/scale.mp4"><img width="100%" src="website/public/media/editorial/scale-small.webp" alt="A robot demonstration with four simulated tasks"><br><strong>Real robot trials</strong></a></td>
+    <td align="center" width="33%"><a href="https://openmanihub.github.io/Demo2Eval/media/video/reconstruction.mp4"><img width="100%" src="website/public/media/editorial/reconstruction-small.webp" alt="Reconstructed bottle scene and arm trajectories"><br><strong>Scene reconstruction</strong></a></td>
+    <td align="center" width="33%"><a href="https://openmanihub.github.io/Demo2Eval/media/video/timing.mp4"><img width="100%" src="website/public/media/editorial/timing-small.webp" alt="The same conveyor task on the robot and in simulation"><br><strong>Policy timing</strong></a></td>
   </tr>
 </table>
 
@@ -32,7 +32,7 @@ Our dataset on [Hugging Face](https://huggingface.co/datasets/YiyangJin/Demo2Eva
 On Linux, install Git, [uv](https://docs.astral.sh/uv/), FFmpeg and ffprobe. The [example](examples/offline.py) generates its own recording and runs without a GPU, robot or model account.
 
 ```bash
-git clone --depth 1 https://github.com/SII-LiuLab/Demo2Eval.git
+git clone --depth 1 https://github.com/OpenManiHub/Demo2Eval.git
 cd Demo2Eval
 uv sync --python 3.11 --locked --extra vision
 uv run --no-sync demo2eval doctor
