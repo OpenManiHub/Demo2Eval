@@ -22,6 +22,7 @@ from demo2eval.domain.contracts import (
     ExecutionProfile,
     Finite,
     Pose,
+    RenderSpec,
     SceneSpec,
     apply_execution_profile,
     read_contract,
@@ -330,11 +331,11 @@ def create(
                     raise ValueError(
                         "conformance packaging requires a completed native evidence job"
                     )
-                ledger = (project / item.reference_ledger).resolve(strict=True)
-                with Store(ledger) as store:
+                reference_ledger = (project / item.reference_ledger).resolve(strict=True)
+                with Store(reference_ledger) as store:
                     identity = reference_identity(
                         store,
-                        ledger.parent,
+                        reference_ledger.parent,
                         item.evidence_run,
                         reference_file,
                         modes=("conformance",),
@@ -392,8 +393,6 @@ def create(
                     "satisfying the declared success requirement"
                 )
             if item.background:
-                from demo2eval.domain.contracts import RenderSpec
-
                 background = (project / item.background).resolve(strict=True)
                 value = scene.model_dump(mode="python")
                 if value.get("render") is None:

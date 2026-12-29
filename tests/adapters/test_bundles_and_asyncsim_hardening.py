@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import yaml
 
@@ -21,8 +23,8 @@ from demo2eval.domain.contracts import (
     SensorSpec,
     TaskSpec,
 )
+from demo2eval.runtime import artifacts
 from demo2eval.simulation import audit as audit_module
-from demo2eval.simulation import policy as policy_module
 
 
 def _minimal_scene(tmp_path: Path) -> SceneSpec:
@@ -119,30 +121,8 @@ def test_validate_installation_accepts_symlinked_install_root(tmp_path, monkeypa
     assert installed["case"] == "demo"
 
 
-def test_bundle_cli_create_passes_workbench_ledger(tmp_path, monkeypatch):
-    captured = {}
-
-    def fake_create(source, output, **kwargs):
-        captured["source"] = source
-        captured["output"] = output
-        captured.update(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setattr(bundle_module, "create", fake_create)
-    args = SimpleNamespace(
-        bundle_operation="create",
-        source=tmp_path / "source.yaml",
-        output=tmp_path / "out",
-        robodojo=tmp_path / "robodojo",
-        timing_profile=None,
-        policy_adapter=[],
-        workbench=tmp_path / "custom_wb",
-    )
-    assert cli_bundles.dispatch(args) == {"ok": True}
-    assert captured["ledger"] == tmp_path / "custom_wb" / "ledger.sqlite"
-
-
-def test_bundle_create_with_background_initializes_missing_render_spec(tmp_path, monkeypatch):
+@pytest.fixture
+def bundle_source(tmp_path):
     scene = _minimal_scene(tmp_path)
     assert scene.render is None
     scene_file = tmp_path / "scene.yaml"
@@ -175,19 +155,77 @@ def test_bundle_create_with_background_initializes_missing_render_spec(tmp_path,
         )
     )
 
-    monkeypatch.setattr(bundle_module, "validate", lambda *_args, **_kw: {})
+    return source_file
+
+
+def test_bundle_create_with_background_initializes_missing_render_spec(tmp_path, bundle_source):
     out = tmp_path / "bundle_out"
-    manifest = bundle_module.create(source_file, out, project=tmp_path)
+    manifest = bundle_module.create(bundle_source, out, project=tmp_path)
     assert "demo" in manifest["cases"]
     packaged = yaml.safe_load((out / "cases" / "demo" / "scene.yaml").read_text())
     assert packaged["render"]["renderer"] == "RayTracedLighting"
     assert packaged["render"]["neural_background"]["backend"] == "isolated-gsplat"
 
 
-def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
-    tmp_path, monkeypatch
+def test_bundle_snapshot_uses_workbench_even_with_reference_ledger(
+    tmp_path, bundle_source, monkeypatch
 ):
-    spec = _minimal_scene(tmp_path)
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    (ref / "ledger.sqlite").touch()
+    (ref / "report.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "accepted": True,
+                "pose_injections_after_reset": 0,
+                "object_binding_audit": {"valid": True},
+                "task_result": {"success": True},
+            }
+        )
+    )
+    source = yaml.safe_load(bundle_source.read_text())
+    source["cases"]["demo"].update(
+        reference_run="ref",
+        reference_kind="conformance",
+        reference_ledger="ref/ledger.sqlite",
+        evidence_run="run",
+    )
+    bundle_source.write_text(yaml.safe_dump(source))
+
+    def identity(store, root, *args, **kwargs):
+        assert root == ref
+        return {"case": "demo", "scene_sha256": bundle_module.digest(tmp_path / "scene.yaml")}
+
+    captured = []
+
+    def snapshot(source, staging, ledger, **kwargs):
+        staging.mkdir()
+        captured.append(ledger)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(artifacts, "reference_identity", identity)
+    monkeypatch.setattr(bundle_module, "snapshot", snapshot)
+    monkeypatch.setattr(bundle_module, "freeze_runtime", lambda *_: None)
+    cli_bundles.dispatch(
+        SimpleNamespace(
+            bundle_operation="create",
+            source=bundle_source,
+            output=tmp_path / "out",
+            robodojo=tmp_path / "robodojo",
+            timing_profile=None,
+            policy_adapter=[],
+            workbench=tmp_path / "custom_wb",
+        )
+    )
+    assert captured == [tmp_path / "custom_wb/ledger.sqlite"]
+
+
+@pytest.mark.parametrize("samples", [0, 1])
+def test_asyncsim_reset_discards_previous_episode(tmp_path, monkeypatch, samples):
+    robot = SimpleNamespace(
+        name="left", actuators=(), gravity_compensation_mode="none", gripper_limiter=None
+    )
+    spec = _minimal_scene(tmp_path).model_copy(update={"robots": (robot,)})
     policy_cfg = tmp_path / "policy.yaml"
     policy_cfg.write_text(
         yaml.safe_dump(
@@ -223,11 +261,6 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
         "_initial_readback",
         lambda _env, _out: {"initial_body_poses": {}, "initial_cameras": {}},
     )
-    monkeypatch.setattr(
-        asyncsim_module,
-        "bind_native_targets",
-        lambda _env, _binding: setattr(_env, "gripper_command_audit", {}),
-    )
     monkeypatch.setattr(asyncsim_module, "stream_profile", lambda *_a, **_kw: object())
     monkeypatch.setattr(
         asyncsim_module,
@@ -237,14 +270,29 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
 
     reset_handlers = []
 
+    @dataclass
+    class Command:
+        groups: dict
+
     class _FakeRuntime:
+        def set_command_handlers(self, dims, apply, release):
+            self.apply = apply
+
+        def set_physics_handler(self, handler):
+            self.step = handler
+
         def add_reset_handler(self, handler):
             reset_handlers.append(handler)
 
     class _FakeBinding:
         def __init__(self):
             self.runtime = _FakeRuntime()
-            self.actions = SimpleNamespace(canonical_mapper=SimpleNamespace(group_dims={}))
+            self.actions = SimpleNamespace(
+                canonical_mapper=SimpleNamespace(
+                    group_dims={"left": 2}, control_target=lambda c: None
+                ),
+                complete_step=lambda dt: None,
+            )
             self.sensors = SimpleNamespace(stream_extractors={}, on_vision_snapshot=None)
 
     class _FakeLoop:
@@ -253,11 +301,13 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
 
         def run_forever(self, *, on_started):
             on_started()
-            # Trigger reset twice to verify idempotent cleanup and zero samples collected.
-            for handler in reset_handlers:
-                handler()
-            for handler in reset_handlers:
-                handler()
+            for commands in ([1.5, 1.5], [0.5] * samples):
+                for handler in reset_handlers:
+                    handler()
+                for opening in commands:
+                    self.runtime.apply(Command({"left": (0.0, opening)}))
+                    for _ in range(round(0.04 / spec.physics_dt_s)):
+                        self.runtime.step(0, spec.physics_dt_s)
 
         def request_stop(self):
             pass
@@ -274,17 +324,34 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
         def close(self):
             pass
 
+    joint = [SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: np.zeros(1)))]
+    key = SimpleNamespace(
+        joint_names=["joint"],
+        data=SimpleNamespace(
+            joint_pos=joint, joint_pos_target=joint, joint_vel=joint, applied_torque=joint
+        ),
+    )
+    body = SimpleNamespace(
+        position=np.zeros(3),
+        quaternion_xyzw=np.array([0, 0, 0, 1]),
+        linear_velocity=np.zeros(3),
+        angular_velocity=np.zeros(3),
+    )
     fake_env = SimpleNamespace(
+        spec=spec,
+        apply_targets=lambda groups: None,
         step_lim=25,
         device="cpu",
         use_fabric=False,
         physics_interface=SimpleNamespace(get_overwrite_gpu_setting=lambda: -1),
         obs_manager=SimpleNamespace(render_for_capture=lambda: None, get_obs=lambda: []),
-        robot_manager=SimpleNamespace(robot_list=[], robot_key=[]),
+        robot_manager=SimpleNamespace(
+            robot_list=[SimpleNamespace(arm_name="left", arm_joint_indices=[0])], robot_key=[key]
+        ),
         capture_manager=SimpleNamespace(sensor_report={}),
         sim_step=lambda render=True: None,
         close=lambda: None,
-        bodies=lambda *_a, **_kw: {},
+        bodies=lambda names: {name: body for name in names},
     )
 
     for name, attrs in (
@@ -354,7 +421,6 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
 
     monkeypatch.setattr(asyncsim_module, "spawn_process", fake_spawn)
     monkeypatch.setattr(asyncsim_module, "terminate_process", lambda _p: None)
-    monkeypatch.setattr(policy_module, "read_policy", policy_module.read_policy)
 
     settings = asyncsim_module.AsyncEvaluation(
         source=tmp_path,
@@ -384,7 +450,16 @@ def test_asyncsim_evaluate_handles_double_reset_zero_samples_and_camera_delay_s(
     assert len(audit_instances) == 2
     assert audit_instances[0].closed
     assert audit_instances[1].closed
-    assert report["arm_tracking"]["rmse_rad"] is None
-    assert report["arm_tracking"]["max_abs_rad"] is None
+    expected = 0.0 if samples else None
+    assert report["arm_tracking"]["rmse_rad"] == expected
+    assert report["arm_tracking"]["max_abs_rad"] == expected
+    group = report["gripper_command_audit"]["groups"]["left"]
+    assert group["commands"] == samples
+    assert group["clipped"] == 0
+    assert group["maximum_requested"] == (0.5 if samples else None)
+    assert report["timing"]["physics_steps"] == samples * round(0.04 / spec.physics_dt_s)
+    with np.load(output.with_suffix(".npz")) as trace:
+        assert len(trace["servo_time_s"]) == samples
+        assert trace["arm_columns"].tolist() == [0]
     assert report["timing"]["camera_delay_frames"] is None
     assert report["timing"]["camera_delay_s"] == pytest.approx(0.04)

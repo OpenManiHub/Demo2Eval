@@ -522,7 +522,10 @@ def bind_native_targets(environment, binding):
     mapper = binding.actions.canonical_mapper
     clipping = environment.gripper_command_audit = {
         "stage": "native command delivery after timeline interpolation",
-        "groups": {
+    }
+
+    def reset_clipping():
+        clipping["groups"] = {
             name: {
                 "commands": 0,
                 "clipped": 0,
@@ -530,8 +533,10 @@ def bind_native_targets(environment, binding):
                 "maximum_requested": None,
             }
             for name in identities
-        },
-    }
+        }
+
+    reset_clipping()
+    binding.runtime.add_reset_handler(reset_clipping)
 
     def apply(command):
         groups = {}
@@ -585,6 +590,11 @@ def bind_preview(environment, binding, path: Path, interval_s: float):
     original = binding.sensors.on_vision_snapshot
     next_time = 0.0
 
+    def reset_preview():
+        nonlocal next_time
+        next_time = 0.0
+        path.unlink(missing_ok=True)
+
     def capture(observations):
         nonlocal next_time
         if original is not None:
@@ -613,6 +623,7 @@ def bind_preview(environment, binding, path: Path, interval_s: float):
         temporary.replace(path)
         next_time = environment.elapsed_s + interval_s
 
+    binding.runtime.add_reset_handler(reset_preview)
     binding.sensors.on_vision_snapshot = capture
 
 
@@ -869,6 +880,8 @@ def evaluate(
             ):
                 trace.clear()
             physics_steps = 0
+            if intervals is not None:
+                intervals.rows.clear()
             contacts = None
             evidence.update(_initial_readback(environment, output))
             if settings.contact_subjects:
