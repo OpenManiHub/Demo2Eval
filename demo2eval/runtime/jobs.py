@@ -147,42 +147,35 @@ def _cache_key_with_inputs(
 
 
 def _visible_cuda_devices() -> tuple[str, ...] | None:
-    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
         return None
-    raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
-    if not raw:
-        return ()
-    devices = tuple(part.strip() for part in raw.split(",") if part.strip())
-    if (
-        not devices
-        or devices == ("-1",)
-        or [d.lower() for d in devices]
-        in (
-            ["none"],
-            ["nodevfiles"],
-        )
-    ):
+    devices = tuple(part.strip() for part in raw.split(","))
+    if any(device.lower() in {"", "-1", "none", "nodevfiles"} for device in devices):
         return ()
     return devices
 
 
-def _nvidia_smi_command(*args: str) -> list[str] | None:
-    devices = _visible_cuda_devices()
-    if devices is None:
-        return ["nvidia-smi", *args]
-    if not devices:
-        return None
-    return ["nvidia-smi", "-i", ",".join(devices), *args]
+def _memory_values(output: str) -> list[float]:
+    values = [float(row) / 1024 for row in output.splitlines() if row.strip()]
+    if not values or any(not math.isfinite(v) or v < 0 for v in values):
+        raise ValueError("invalid NVIDIA memory reading")
+    return values
 
 
 def gpu_memory_gib() -> float:
-    argv = _nvidia_smi_command("--query-gpu=memory.used", "--format=csv,noheader,nounits")
-    if argv is None:
-        raise RuntimeError("no visible CUDA devices (CUDA_VISIBLE_DEVICES is empty)")
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-    if r.returncode != 0:
+    """The aggregate host ceiling includes devices outside the worker's mask."""
+    if _visible_cuda_devices() == ():
+        raise RuntimeError("no visible CUDA devices configured")
+    result = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode:
         raise RuntimeError("GPU is inaccessible; run the job on the authorized host")
-    return sum(float(x) for x in r.stdout.splitlines() if x.strip()) / 1024
+    return sum(_memory_values(result.stdout))
 
 
 class Runner:
@@ -263,26 +256,27 @@ class Runner:
                 return f"cannot establish service ownership: {unit}"
             if result.stdout.strip() in {"active", "activating", "reloading", "deactivating"}:
                 return f"waiting for independent service: {unit}"
+        devices = _visible_cuda_devices()
+        exclusive = self.budget.get("exclusive_gpu")
+        if devices == () and (exclusive or (spec is not None and spec.gpu)):
+            return "no visible CUDA devices configured"
+        smi = ["nvidia-smi"]
+        if devices:
+            smi.extend(["-i", ",".join(devices)])
         if spec is not None and spec.gpu_reservation_gib is not None:
-            argv = _nvidia_smi_command("--query-gpu=memory.free", "--format=csv,noheader,nounits")
-            if argv is None:
-                return "no visible CUDA devices configured"
-            result = query(argv)
+            result = query([*smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"])
             if result is None or result.returncode:
                 return "cannot establish GPU ownership: NVIDIA device query unavailable"
             try:
-                free = [float(v) / 1024 for v in result.stdout.splitlines() if v.strip()]
-            except ValueError:
-                free = []
-            if not free or min(free) < spec.gpu_reservation_gib:
-                return "waiting for the declared GPU-memory reservation"
-            if gpu_memory_gib() + spec.gpu_reservation_gib > spec.gpu_memory_gib:
+                if min(_memory_values(result.stdout)) < spec.gpu_reservation_gib:
+                    return "waiting for the declared GPU-memory reservation"
+                used = gpu_memory_gib()
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                return "cannot establish GPU ownership: NVIDIA memory query unavailable"
+            if used + spec.gpu_reservation_gib > spec.gpu_memory_gib:
                 return "GPU reservation would cross the aggregate host-use ceiling"
-        if self.budget.get("exclusive_gpu"):
-            argv = _nvidia_smi_command("--query-compute-apps=pid", "--format=csv,noheader,nounits")
-            if argv is None:
-                return "no visible CUDA devices configured"
-            result = query(argv)
+        if exclusive:
+            result = query([*smi, "--query-compute-apps=pid", "--format=csv,noheader,nounits"])
             if result is None or result.returncode:
                 return "cannot establish GPU ownership: NVIDIA device query unavailable"
             if result.stdout.strip():
@@ -431,6 +425,8 @@ class Runner:
         return self.gpu_budget_s - store.gpu_seconds()
 
     def _claim_gpu(self, store, spec, identity, directory, lock):
+        if _visible_cuda_devices() == ():
+            return "failed", "no visible CUDA devices configured"
         queued = last_change = time.monotonic()
         previous = None
         while True:
@@ -585,7 +581,8 @@ class Runner:
             )
         env["DEMO2EVAL_FAILURE_PATH"] = str(directory / "failure")
         state = "failed"
-        peak_ram = peak_gpu = 0.0
+        peak_ram = 0.0
+        peak_gpu = None if spec.gpu else 0.0
         error = None
         outputs = {}
         proc = None
@@ -686,7 +683,7 @@ class Runner:
                     if spec.gpu and time.monotonic() - gpu_checked >= 1.0:
                         gpu_checked = time.monotonic()
                         try:
-                            peak_gpu = max(peak_gpu, gpu_memory_gib())
+                            peak_gpu = max(peak_gpu or 0.0, gpu_memory_gib())
                             gpu_timeouts = 0
                         except subprocess.TimeoutExpired:
                             gpu_timeouts += 1
@@ -703,7 +700,7 @@ class Runner:
                             f"worker RAM {peak_ram:.2f} GiB crossed its {ram_limit:.2f} GiB cap",
                         )
                         break
-                    if peak_gpu > spec.gpu_memory_gib:
+                    if peak_gpu is not None and peak_gpu > spec.gpu_memory_gib:
                         state, error = (
                             "resource_exhausted",
                             f"GPU use {peak_gpu:.2f} GiB crossed its "
@@ -730,6 +727,8 @@ class Runner:
                     time.sleep(0.2)
                 if proc is not None and proc.poll() is None:
                     terminate_process(proc, grace_s=10)
+                elif proc.returncode == 0 and peak_gpu is None:
+                    state, error = "failed", "GPU job finished without a valid memory sample"
                 elif proc.returncode == 0:
                     state = "completed"
                 else:

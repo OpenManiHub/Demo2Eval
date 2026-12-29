@@ -13,14 +13,16 @@ import pytest
 from demo2eval.runtime import jobs, process
 
 
-def test_gpu_queries_scope_to_cuda_visible_devices(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mask", ["2, 3", "GPU-01234567-89ab-cdef-0123-456789abcdef", None])
+def test_gpu_mask_scopes_ownership_but_not_the_host_ceiling(tmp_path, monkeypatch, mask):
     seen_commands: list[list[str]] = []
 
     def fake_run(argv, **kwargs):
         del kwargs
         seen_commands.append(list(argv))
         if "--query-gpu=memory.used" in argv:
-            return SimpleNamespace(returncode=0, stdout="2048\n")
+            assert "-i" not in argv
+            return SimpleNamespace(returncode=0, stdout="2048\n20480\n")
         if "--query-gpu=memory.free" in argv:
             return SimpleNamespace(returncode=0, stdout="16384\n")
         if "--query-compute-apps=pid" in argv:
@@ -28,10 +30,11 @@ def test_gpu_queries_scope_to_cuda_visible_devices(tmp_path, monkeypatch):
         raise AssertionError(f"unexpected command: {argv}")
 
     monkeypatch.setattr(jobs.subprocess, "run", fake_run)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 3")
-
-    assert jobs.gpu_memory_gib() == pytest.approx(2.0)
-    assert seen_commands[-1][:3] == ["nvidia-smi", "-i", "2,3"]
+    monkeypatch.setattr(jobs, "available_ram_gib", lambda: 64.0)
+    if mask is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
 
     runner = jobs.Runner(tmp_path / "wb")
     runner.budget["exclusive_gpu"] = True
@@ -43,18 +46,67 @@ def test_gpu_queries_scope_to_cuda_visible_devices(tmp_path, monkeypatch):
         gpu_reservation_gib=8.0,
         gpu_memory_gib=24.0,
     )
-    assert runner.resource_wait_reason(spec) is None
-    assert all(cmd[:3] == ["nvidia-smi", "-i", "2,3"] for cmd in seen_commands)
+    assert "aggregate host" in runner.resource_wait_reason(spec)
+    seen_commands.clear()
+    assert runner.resource_wait_reason(spec.model_copy(update={"gpu_memory_gib": 32})) is None
+    free, used, owners = seen_commands
+    for cmd in (free, owners):
+        if mask is None:
+            assert "-i" not in cmd
+        else:
+            assert cmd[:3] == ["nvidia-smi", "-i", mask.replace(" ", "")]
+    assert "-i" not in used
 
 
-def test_empty_cuda_visible_devices_reports_unavailable(tmp_path, monkeypatch):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+@pytest.mark.parametrize("mask", ["", "-1", "none", "NoDevFiles"])
+def test_empty_cuda_visible_devices_reports_unavailable(tmp_path, monkeypatch, mask):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    monkeypatch.setattr(jobs, "available_ram_gib", lambda: 64.0)
     with pytest.raises(RuntimeError, match="no visible CUDA devices"):
         jobs.gpu_memory_gib()
 
-    runner = jobs.Runner(tmp_path / "wb")
+    runner = jobs.Runner(tmp_path / "wb", gpu_hours=1)
+    spec = jobs.JobSpec(capability="probe", version="1", argv=("unused",), gpu=True)
+    assert runner.resource_wait_reason(spec) == "no visible CUDA devices configured"
+    assert runner.run(spec)["execution_started"] is False
     runner.budget["exclusive_gpu"] = True
     assert runner.resource_wait_reason() == "no visible CUDA devices configured"
+
+
+@pytest.mark.parametrize("reading", ["", "nan", "-1", "N/A"])
+def test_invalid_gpu_reading_is_not_zero(monkeypatch, reading):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(
+        jobs.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=reading)
+    )
+    with pytest.raises(ValueError):
+        jobs.gpu_memory_gib()
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_short_gpu_job_requires_a_valid_sample(tmp_path, monkeypatch, timeout):
+    def probe():
+        if timeout:
+            raise subprocess.TimeoutExpired("nvidia-smi", 10)
+        return 0.0
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(jobs, "available_ram_gib", lambda: 64.0)
+    monkeypatch.setattr(jobs, "gpu_memory_gib", probe)
+    spec = jobs.JobSpec(
+        capability="probe",
+        version="1",
+        gpu=True,
+        argv=(sys.executable, "-c", "import time; time.sleep(0.25)"),
+    )
+    result = jobs.Runner(tmp_path / "wb", gpu_hours=1).run(spec)
+    if timeout:
+        assert result["state"] == "failed"
+        assert result["peak_gpu_gib"] is None
+        assert "without a valid memory sample" in result["error"]
+    else:
+        assert result["state"] == "completed"
+        assert result["peak_gpu_gib"] == 0.0
 
 
 def test_isolated_environment_strip_runtime_omits_isaac_and_conda_vars():
