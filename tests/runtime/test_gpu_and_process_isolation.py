@@ -115,13 +115,16 @@ time.sleep(30)
 def test_spawn_process_allows_graceful_sigterm_shutdown(tmp_path):
     marker = tmp_path / "graceful.txt"
     script = f"""
-import pathlib, signal, sys, time
+import pathlib, signal, time
+received = []
 def handle(_sig, _frame):
-    pathlib.Path({str(marker)!r}).write_text("clean")
-    sys.exit(0)
+    received.append(_sig)
 signal.signal(signal.SIGTERM, handle)
 print("READY", flush=True)
-time.sleep(30)
+while not received:
+    time.sleep(0.01)
+time.sleep(0.05)
+pathlib.Path({str(marker)!r}).write_text(str(len(received)))
 """
     proc = process.spawn_process(
         [sys.executable, "-c", script],
@@ -131,7 +134,7 @@ time.sleep(30)
     try:
         assert proc.stdout.readline().strip() == "READY"
         process.terminate_process(proc, grace_s=3)
-        assert marker.read_text() == "clean"
+        assert marker.read_text() == "1"
         assert proc.returncode == 0
     finally:
         process.terminate_process(proc, grace_s=1)

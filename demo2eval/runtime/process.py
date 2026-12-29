@@ -54,16 +54,13 @@ import ctypes, os, signal, subprocess, sys
 child = None
 def hard_stop(_number, _frame):
     os.killpg(os.getpgrp(), signal.SIGKILL)
-def forward_stop(number, _frame):
+def group_stop(number, frame):
+    # killpg already signalled the worker. Stay alive to reap it and its group.
     if child is None:
-        os._exit(128 + number)
-    try:
-        child.terminate()
-    except ProcessLookupError:
-        pass
+        hard_stop(number, frame)
 signal.signal(signal.SIGUSR1, hard_stop)
-signal.signal(signal.SIGTERM, forward_stop)
-signal.signal(signal.SIGHUP, forward_stop)
+signal.signal(signal.SIGTERM, group_stop)
+signal.signal(signal.SIGHUP, group_stop)
 libc = ctypes.CDLL(None)
 assert libc.prctl(1, signal.SIGUSR1, 0, 0, 0) == 0, 'cannot bind worker lifetime'
 assert os.getppid() == int(sys.argv[1]), 'job controller disappeared'
