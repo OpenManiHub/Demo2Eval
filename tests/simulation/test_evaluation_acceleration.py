@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -22,6 +24,7 @@ from demo2eval.simulation.acceleration import (
     fast_video_stream_writer,
     prepare_headless_experience,
     resolve_worker_acceleration,
+    worker_acceleration_overrides,
 )
 from demo2eval.simulation.worker import _BASE_KIT_ARGS, _launcher_options
 
@@ -233,6 +236,67 @@ def test_resolve_worker_acceleration_from_config_and_env_overrides(tmp_path):
         resolve_worker_acceleration("evaluate", {"DEMO2EVAL_PHYSICS_THREADS": "abc"})
     with pytest.raises(ValueError, match=r"\[0, 256\]"):
         resolve_worker_acceleration("evaluate", {"DEMO2EVAL_PHYSICS_THREADS": "300"})
+
+
+def test_worker_overrides_survive_job_isolation(tmp_path, monkeypatch):
+    from demo2eval.runtime.jobs import JobSpec, Runner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEMO2EVAL_UNRELATED", "private")
+    env = worker_acceleration_overrides(
+        {
+            "DEMO2EVAL_HEADLESS_EXACT": "true",
+            "DEMO2EVAL_UNPACED_RENDER": "1",
+            "DEMO2EVAL_PHYSICS_THREADS": "3",
+            "DEMO2EVAL_SHADER_CACHE_DIR": "cache",
+            "DEMO2EVAL_UNRELATED": "private",
+        }
+    )
+    target = tmp_path / "overrides.yaml"
+    script = """
+import os, sys
+from pathlib import Path
+from demo2eval.simulation.acceleration import resolve_worker_acceleration
+assert 'DEMO2EVAL_UNRELATED' not in os.environ
+opts = resolve_worker_acceleration('evaluate', os.environ)
+assert opts.headless_exact and opts.unpaced_render and opts.physics_threads == 3
+Path(sys.argv[1]).write_text(str(opts.shader_cache_dir))
+"""
+    job = JobSpec(
+        capability="cpu-test",
+        version="1",
+        environment=env,
+        outputs=(target,),
+        argv=(sys.executable, "-c", script, str(target)),
+    )
+    assert Runner(tmp_path / "workbench").run(job)["state"] == "completed"
+    assert target.read_text() == str(tmp_path / "cache")
+
+
+def test_fabric_pose_follows_live_parent_with_ros_optical_axes(monkeypatch):
+    from scipy.spatial.transform import Rotation
+
+    from demo2eval.simulation import capture
+
+    monkeypatch.delenv("DEMO2EVAL_SCENE", raising=False)
+    camera = SimpleNamespace(prim_path="/World/arm/wrist/camera")
+    manager = SimpleNamespace(cameras=[[camera]])
+    reader = capture.DirectCapture(1, {}, manager, "cpu")
+    reader.initialize(SimpleNamespace(cfg=SimpleNamespace(sim=SimpleNamespace(use_fabric=True))))
+    matrix = np.eye(4)
+    monkeypatch.setattr(capture, "_fabric_world_matrix", lambda path: matrix)
+    for height, angle in ((1.0, 0.0), (0.534, 0.8)):
+        expected = Rotation.from_euler("z", angle)
+        matrix[:3, :3] = (expected.as_matrix() @ np.diag([1, -1, -1])).T
+        matrix[3, :3] = [0.12, -0.04, height]
+        pose = reader.pose(0)
+        np.testing.assert_allclose(pose[:3], [0.12, -0.04, height])
+        np.testing.assert_allclose(
+            Rotation.from_quat(pose[3:]).as_matrix(), expected.as_matrix(), atol=1e-8
+        )
+    matrix[:3, :3] = 0
+    with pytest.raises(RuntimeError, match="Fabric camera orientation"):
+        reader.pose(0)
 
 
 def test_build_worker_kit_args_preserves_base_and_quotes_paths(tmp_path):

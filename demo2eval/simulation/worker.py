@@ -94,7 +94,9 @@ def main():
         else:
             from demo2eval.simulation.native import execute
 
-            execute(app, args.mode, args.source.resolve(), args.output.resolve(), started)
+            execute(
+                app, args.mode, args.source.resolve(), args.output.resolve(), started, gui=args.gui
+            )
     except BaseException as error:
         import sys
         import traceback

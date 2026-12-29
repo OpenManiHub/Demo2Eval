@@ -81,6 +81,20 @@ def _parse_threads_env(name: str, raw: str) -> int:
     return value
 
 
+def worker_acceleration_overrides(env: Mapping[str, str]) -> dict[str, str]:
+    """Pass only explicit Kit overrides across the isolated job boundary."""
+    keys = (
+        "DEMO2EVAL_HEADLESS_EXACT",
+        "DEMO2EVAL_UNPACED_RENDER",
+        "DEMO2EVAL_PHYSICS_THREADS",
+        "DEMO2EVAL_SHADER_CACHE_DIR",
+    )
+    overrides = {key: env[key].strip() for key in keys if env.get(key, "").strip()}
+    if cache := overrides.get("DEMO2EVAL_SHADER_CACHE_DIR"):
+        overrides["DEMO2EVAL_SHADER_CACHE_DIR"] = str(Path(cache).resolve())
+    return overrides
+
+
 def resolve_worker_acceleration(
     mode: str,
     env: Mapping[str, str],

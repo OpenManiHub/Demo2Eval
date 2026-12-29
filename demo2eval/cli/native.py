@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -254,6 +255,9 @@ def dispatch(args, parser):
     runtime, environment = _runtime(args, parser, scene, endpoint)
     extra, media = (), ()
     if args.command == "evaluate":
+        from demo2eval.simulation.acceleration import worker_acceleration_overrides
+
+        environment.update(worker_acceleration_overrides(os.environ))
         if not 1 <= args.fixture_chunk <= 64:
             parser.error("fixture chunk must contain 1..64 actions")
         environment["DEMO2EVAL_RECORD_VIDEO"] = "0" if args.no_video else "1"

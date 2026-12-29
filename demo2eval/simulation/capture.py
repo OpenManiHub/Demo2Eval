@@ -96,6 +96,36 @@ def render_settings():
     }
 
 
+def _fabric_world_matrix(path: str) -> np.ndarray:
+    """Read the same world transform Hydra uses, including moving ancestors."""
+    import omni.usd
+    import usdrt
+
+    stage = usdrt.Usd.Stage.Attach(omni.usd.get_context().get_stage_id())
+    hierarchy = usdrt.hierarchy.IFabricHierarchy().get_fabric_hierarchy(
+        stage.GetFabricId(), stage.GetStageIdAsStageId()
+    )
+    hierarchy.update_world_xforms()
+    attr = stage.GetPrimAtPath(path).GetAttribute("omni:fabric:worldMatrix")
+    matrix = np.asarray(attr.Get() if attr.IsValid() else None, dtype=np.float64)
+    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+        raise RuntimeError(f"missing or invalid Fabric camera transform at {path}")
+    return matrix
+
+
+def _fabric_camera_pose(path: str):
+    from scipy.spatial.transform import Rotation
+
+    # Gf matrices use row vectors. Convert the USD camera's -Z forward, +Y up
+    # axes to the ROS optical convention used by get_world_pose(camera_axes="ros").
+    matrix = _fabric_world_matrix(path)
+    axes = matrix[:3, :3].T
+    if np.linalg.det(axes) <= 0:
+        raise RuntimeError(f"invalid Fabric camera orientation at {path}")
+    rotation = Rotation.from_matrix(axes @ np.diag([1, -1, -1]))
+    return matrix[3, :3], rotation.as_quat()[[3, 0, 1, 2]]
+
+
 class DirectCapture:
     def __init__(self, num_envs, config, camera_manager, device):
         self.num_envs = num_envs
@@ -108,10 +138,12 @@ class DirectCapture:
         self.sensor = None
         self.sensor_report = None
         self.sim = None
+        self.use_fabric = False
         self._transition_cache = {}
 
     def initialize(self, sim):
         self.sim = sim
+        self.use_fabric = bool(sim.cfg.sim.use_fabric)
         if os.environ.get("DEMO2EVAL_SCENE"):
             from demo2eval.simulation.registration import scene
 
@@ -125,7 +157,10 @@ class DirectCapture:
 
     def pose(self, cam_id: int, env_id: int = 0):
         camera = self.camera_manager.cameras[env_id][cam_id]
-        position, wxyz = camera.get_world_pose(camera_axes="ros")
+        if self.use_fabric:
+            position, wxyz = _fabric_camera_pose(camera.prim_path)
+        else:
+            position, wxyz = camera.get_world_pose(camera_axes="ros")
         position, wxyz = [
             np.asarray(x.detach().cpu() if hasattr(x, "detach") else x) for x in (position, wxyz)
         ]

@@ -661,7 +661,16 @@ def bind_preview(environment, binding, path: Path, interval_s: float):
 
 
 def evaluate(
-    app, cfg, runtime: Path, spec: SceneSpec, output: Path, *, settings, station, close_resources
+    app,
+    cfg,
+    runtime: Path,
+    spec: SceneSpec,
+    output: Path,
+    *,
+    settings,
+    station,
+    close_resources,
+    gui=False,
 ):
     from demo2eval.simulation.acceleration import (
         CompactPhysxBufferGuard,
@@ -688,6 +697,7 @@ def evaluate(
     from async_server.server import AsyncSimServer
     from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
+    acceleration = resolve_worker_acceleration("evaluate", os.environ, settings=settings, gui=gui)
     endpoint = read_policy(Path(os.environ["DEMO2EVAL_POLICY_CONFIG"]))
     configured_hz = float(cfg.eval_cfg.observation.collect_freq)
     if endpoint.control_hz is None or not np.isclose(configured_hz, endpoint.control_hz):
@@ -754,12 +764,12 @@ def evaluate(
                 cfg.sim.physx = {}
             apply_compact_physx_buffers(cfg.sim.physx)
             buffer_guard = CompactPhysxBufferGuard()
-        if settings.physics_threads is not None:
+        if acceleration.physics_threads is not None:
             import carb.settings
 
             thread_settings = carb.settings.get_settings()
             previous_threads = thread_settings.get("/persistent/physics/numThreads")
-            thread_settings.set_int("/persistent/physics/numThreads", settings.physics_threads)
+            thread_settings.set_int("/persistent/physics/numThreads", acceleration.physics_threads)
         cfg.eval_cfg.update(
             {
                 "config_name": "demo2eval",
@@ -1151,7 +1161,7 @@ def evaluate(
             "inference_time_s": result["inference_time_s"],
             "performance": performance,
             "transport": result.get("transport"),
-            "physics_threads": settings.physics_threads,
+            "physics_threads": acceleration.physics_threads,
             "physics_execution": {
                 "device": str(environment.device),
                 "gpu_override": environment.physics_interface.get_overwrite_gpu_setting(),
@@ -1174,10 +1184,10 @@ def evaluate(
             else None,
             **evidence,
         }
-        acceleration = resolve_worker_acceleration("evaluate", os.environ, settings=settings)
         if (
             acceleration.headless_exact
             or acceleration.unpaced_render
+            or acceleration.physics_threads != settings.physics_threads
             or acceleration.shader_cache_dir is not None
             or settings.use_fabric is not None
             or settings.compact_physx_buffers
