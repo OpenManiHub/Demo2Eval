@@ -154,6 +154,8 @@ def command_timeline(
     root = bundle.root
     names = bundle.joints_per_arm[arm]
     if source == "wire":
+        if gripper_source not in {None, "wire"}:
+            raise ValueError("wire timeline cannot mix another gripper_source on one clock")
         q = np.load(root / f"sent-{arm}-position.npy", allow_pickle=False)
         valid = np.load(root / f"sent-{arm}-valid.npy", allow_pickle=False)
         stamps = np.load(root / f"sent-{arm}-send-time-ns.npy", allow_pickle=False)
@@ -166,12 +168,16 @@ def command_timeline(
     elif source in {"controller", "state", "action"}:
         if source == "controller" and gripper_source not in {"action", "state"}:
             raise ValueError("controller has no gripper stream; request mixed evidence explicitly")
+        if source != "controller" and gripper_source not in {None, source}:
+            raise ValueError(f"{source} timeline cannot mix gripper_source={gripper_source!r}")
         prefix = {"controller": "controller-", "state": "", "action": "action-"}[source]
         suffix = "joint_pos" if source == "state" else "joint"
         q = np.load(root / f"{prefix}{arm}-{suffix}.npy", allow_pickle=False)
         gs = gripper_source if source == "controller" else source
         gripper_file = f"{arm}-gripper_pos.npy" if gs == "state" else f"action-{arm}-gripper.npy"
         gripper = np.load(root / gripper_file, allow_pickle=False)
+        if gripper.ndim != 2 or not gripper.shape[1]:
+            raise ValueError(f"{gripper_file}: expected at least one gripper channel")
         q = np.column_stack((q, gripper))
         names += tuple(f"gripper{i}" for i in range(gripper.shape[1]))
         clock = (
