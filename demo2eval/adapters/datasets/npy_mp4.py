@@ -176,6 +176,8 @@ def command_timeline(
         gs = gripper_source if source == "controller" else source
         gripper_file = f"{arm}-gripper_pos.npy" if gs == "state" else f"action-{arm}-gripper.npy"
         gripper = np.load(root / gripper_file, allow_pickle=False)
+        if gripper.ndim != 2 or not gripper.shape[1]:
+            raise ValueError(f"{gripper_file}: expected at least one gripper channel")
         q = np.column_stack((q, gripper))
         names += tuple(f"gripper{i}" for i in range(gripper.shape[1]))
         clock = (

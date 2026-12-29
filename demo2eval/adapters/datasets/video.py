@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 from contextlib import contextmanager
 from fractions import Fraction
@@ -99,6 +100,7 @@ def video_frames(path: Path, *, select: tuple[int, ...] | None = None):
         if process.stdout is not None:
             process.stdout.close()
             process.stdout = None
+        expected = {0} if exhausted else {0, -signal.SIGPIPE, -signal.SIGTERM, 255}
         try:
             error = process.communicate(timeout=15)[1].decode(errors="replace")
         except subprocess.TimeoutExpired:
@@ -106,9 +108,8 @@ def video_frames(path: Path, *, select: tuple[int, ...] | None = None):
             error = process.communicate(timeout=10)[1].decode(errors="replace")
             if exhausted:
                 raise RuntimeError(f"video decoding timed out: {error[-500:]}") from None
-        if exhausted and process.returncode != 0:
-            raise RuntimeError(f"video decoding failed: {error[-500:]}")
-        if not exhausted and process.returncode not in (0, -13, -15, 255):
+            expected.add(-signal.SIGKILL)
+        if process.returncode not in expected:
             raise RuntimeError(f"video decoding failed: {error[-500:]}")
 
 

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from demo2eval.adapters.datasets import npy_mp4, video
-from demo2eval.cli.recordings import ingest
+from demo2eval.cli.recordings import ingest, inventory
 
 
 def test_video_frames_terminates_before_closing_stdout_and_kills_on_timeout(tmp_path, monkeypatch):
@@ -41,6 +41,7 @@ def test_video_frames_terminates_before_closing_stdout_and_kills_on_timeout(tmp_
             events.append("process.terminate")
 
         def kill(self):
+            self.returncode = -9
             events.append("process.kill")
 
         def communicate(self, timeout=None):
@@ -73,6 +74,21 @@ def test_video_frames_terminates_before_closing_stdout_and_kills_on_timeout(tmp_
     with video.video_frames(tmp_path / "clip.mp4") as frames:
         next(frames)
     assert events == ["process.terminate", "stdout.close", "process.kill"]
+
+    with pytest.raises(LookupError, match="consumer"):
+        with video.video_frames(tmp_path / "clip.mp4") as frames:
+            next(frames)
+            raise LookupError("consumer")
+
+    # An external kill still indicates a failed decoder.
+    monkeypatch.setattr(
+        video.subprocess,
+        "Popen",
+        lambda *_a, **_kw: _FakeProcess(timeout_first=False, returncode=-9),
+    )
+    with pytest.raises(RuntimeError, match="decoding failed"):
+        with video.video_frames(tmp_path / "clip.mp4") as frames:
+            next(frames)
 
 
 def test_video_writer_close_reports_encoder_failure_despite_broken_pipe(tmp_path, monkeypatch):
@@ -138,6 +154,10 @@ def test_npy_mp4_rejects_mixed_gripper_source_on_single_clock_and_ingest_validat
     _write_minimal_npy_episode(episode)
     bundle = npy_mp4.NpyMp4Adapter().read(episode)
 
+    droid = bundle.model_copy(update={"adapter": "droid-raw-1", "arms": ("panda",)})
+    with pytest.raises(ValueError, match="DROID mixed"):
+        inventory(droid, "state", "action")
+
     with pytest.raises(ValueError, match="cannot mix gripper_source"):
         npy_mp4.command_timeline(bundle, "left", "state", "action")
 
@@ -149,7 +169,17 @@ def test_npy_mp4_rejects_mixed_gripper_source_on_single_clock_and_ingest_validat
     ts = np.array([1_000_000_000, 1_040_000_000, 1_080_000_000], dtype=np.int64)
     np.save(episode / "action-left-joint.npy", np.zeros((3, 6), dtype=np.float64))
     np.save(episode / "action-left-gripper.npy", np.full((3, 1), 0.2, dtype=np.float64))
-    np.save(episode / "controller-left-timestamp-ns.npy", ts)
+    np.save(episode / "controller-left-timestamp-ns.npy", ts - 20_000_000)
     result = ingest(episode, None, "state", "action")
     assert result["control"]["source"] == "state"
     assert result["control"]["gripper_source"] == "action"
+    arm = result["control"]["arms"]["left"]
+    assert arm["range_s"] == pytest.approx([0.02, 0.10])
+    assert arm["gripper_range_s"] == pytest.approx([0.0, 0.08])
+
+    np.save(episode / "controller-left-timestamp-ns.npy", ts - 500_000_000)
+    with pytest.raises(ValueError, match="do not overlap"):
+        ingest(episode, None, "state", "action")
+    np.save(episode / "action-left-gripper.npy", np.empty((3, 0)))
+    with pytest.raises(ValueError, match="gripper channel"):
+        ingest(episode, None, "state", "action")
