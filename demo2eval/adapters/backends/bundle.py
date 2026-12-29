@@ -22,6 +22,7 @@ from demo2eval.domain.contracts import (
     ExecutionProfile,
     Finite,
     Pose,
+    RenderSpec,
     SceneSpec,
     apply_execution_profile,
     read_contract,
@@ -270,6 +271,7 @@ def create(
     robodojo: Path | None = None,
     timing_profile: Path | None = None,
     policy_adapters: tuple[str, ...] = (),
+    ledger: Path | None = None,
 ) -> dict:
     """Copy the declared scene inputs and robot dependencies into a relocatable bundle."""
     spec = read_contract(source, BundleSource)
@@ -329,11 +331,11 @@ def create(
                     raise ValueError(
                         "conformance packaging requires a completed native evidence job"
                     )
-                ledger = (project / item.reference_ledger).resolve(strict=True)
-                with Store(ledger) as store:
+                reference_ledger = (project / item.reference_ledger).resolve(strict=True)
+                with Store(reference_ledger) as store:
                     identity = reference_identity(
                         store,
-                        ledger.parent,
+                        reference_ledger.parent,
                         item.evidence_run,
                         reference_file,
                         modes=("conformance",),
@@ -393,6 +395,10 @@ def create(
             if item.background:
                 background = (project / item.background).resolve(strict=True)
                 value = scene.model_dump(mode="python")
+                if value.get("render") is None:
+                    value["render"] = RenderSpec(renderer="RayTracedLighting").model_dump(
+                        mode="python"
+                    )
                 recipe = output / "cases" / name / "render.yaml"
                 recipe.parent.mkdir(parents=True, exist_ok=True)
                 recipe.write_text(
@@ -604,7 +610,7 @@ def create(
             snapshot(
                 robodojo,
                 staging,
-                project / "workbench/ledger.sqlite",
+                ledger or project / "workbench/ledger.sqlite",
                 policy_adapters=policy_adapters,
             )
             freeze_runtime(staging, output)
@@ -688,7 +694,7 @@ def install(
     execution_profile: str = "policy",
 ) -> dict:
     """Build a pinned Dojo runtime without changing its original checkout or source bundle."""
-    bundle, output = bundle.resolve(), output.absolute()
+    bundle, output = bundle.resolve(), output.resolve()
     validate(bundle)
     if output.is_relative_to(bundle):
         raise ValueError("install outside the immutable source bundle")
@@ -807,8 +813,9 @@ def install(
 
 def validate_installation(runtime: Path, scene_path: Path, robot_asset: Path):
     installation = yaml.safe_load((runtime / "installation.yaml").read_text())
-    if scene_path.resolve() != Path(installation["scene"]) or robot_asset.resolve() != Path(
-        installation["robot_asset"]
+    if (
+        scene_path.resolve() != Path(installation["scene"]).resolve()
+        or robot_asset.resolve() != Path(installation["robot_asset"]).resolve()
     ):
         raise ValueError("installed runtime must use its declared scene and robot")
     scene = read_contract(scene_path, SceneSpec)

@@ -181,16 +181,40 @@ def adapt(source: Path, output: Path) -> dict:
 
 
 def _timelines(bundle, replay_source, gripper_source):
+    separate_gripper = (
+        bundle.adapter == "npy-mp4-v1"
+        and gripper_source is not None
+        and replay_source != "controller"
+        and gripper_source != replay_source
+    )
     timelines = [
-        command_timeline(bundle, arm, replay_source, gripper_source) for arm in bundle.arms
+        command_timeline(bundle, arm, replay_source, None if separate_gripper else gripper_source)
+        for arm in bundle.arms
     ]
-    origin = recording_origin(bundle, timelines)
+    grippers = {
+        arm: command_timeline(bundle, arm, gripper_source)
+        for arm in bundle.arms
+        if separate_gripper
+    }
+    origin = recording_origin(bundle, [*timelines, *grippers.values()])
+
+    def bounds(track):
+        shift = (track.origin_ns - origin) * 1e-9
+        return [float(track.times_s.min()) + shift, float(track.times_s.max()) + shift]
+
     coverage = {}
     for arm, timeline in zip(bundle.arms, timelines, strict=True):
-        start = float(timeline.times_s.min())
-        stop = float(timeline.times_s.max())
-        shift = (timeline.origin_ns - origin) * 1e-9
-        coverage[arm] = {"channels": timeline.channels, "range_s": [start + shift, stop + shift]}
+        start, stop = bounds(timeline)
+        coverage[arm] = {"channels": timeline.channels, "range_s": [start, stop]}
+        if arm in grippers:
+            grip = grippers[arm]
+            joints = len(bundle.joints_per_arm[arm])
+            if len(grip.channels) <= joints or grip.channels[joints:] != timeline.channels[joints:]:
+                raise ValueError(f"{arm}: incompatible gripper channels")
+            first, last = bounds(grip)
+            if first > stop or last < start:
+                raise ValueError(f"{arm}: gripper and arm timelines do not overlap")
+            coverage[arm]["gripper_range_s"] = [first, last]
     return origin, coverage
 
 
