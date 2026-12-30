@@ -4,8 +4,67 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
+import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
+
+_BASE_KIT_ARGS = (
+    "--/app/updateOrder/checkForHydraRenderComplete=1000 "
+    "--/app/renderer/waitIdle=true --/app/hydraEngine/waitIdle=true"
+)
+
+
+def _launcher_options(
+    mode: str,
+    output: Path,
+    render_profile,
+    env: Mapping[str, str],
+    *,
+    gui: bool,
+    base_kit_args: str = _BASE_KIT_ARGS,
+    isaaclab_root: Path | None = None,
+) -> dict:
+    from demo2eval.simulation.acceleration import (
+        build_worker_kit_args,
+        prepare_headless_experience,
+        resolve_worker_acceleration,
+    )
+
+    acceleration = resolve_worker_acceleration(mode, env, gui=gui)
+    if acceleration.shader_cache_dir is not None:
+        acceleration.shader_cache_dir.mkdir(parents=True, exist_ok=True)
+    options = {
+        "headless": not gui,
+        "enable_cameras": True,
+        "kit_args": build_worker_kit_args(base_kit_args, acceleration),
+    }
+    if acceleration.headless_exact:
+        experience = prepare_headless_experience(
+            output.resolve().parent,
+            isaaclab_root=isaaclab_root,
+        )
+        options["experience"] = str(experience)
+    if render_profile:
+        options.update(
+            renderer=render_profile.renderer,
+            samples_per_pixel_per_frame=render_profile.samples_per_pixel,
+        )
+    return options
+
+
+def _launch(launcher, options):
+    # Isaac Lab splits kit_args on whitespace, including inside quoted paths.
+    args = shlex.split(options["kit_args"])
+    if args == options["kit_args"].split():
+        return launcher(options)
+    previous = sys.argv
+    try:
+        sys.argv = [*previous, *args]
+        return launcher({**options, "kit_args": ""})
+    finally:
+        sys.argv = previous
 
 
 def main():
@@ -28,27 +87,18 @@ def main():
     os.environ.setdefault("ACCEPT_EULA", "Y")
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
     started = time.monotonic()
-    settings = (
-        "--/app/updateOrder/checkForHydraRenderComplete=1000 "
-        "--/app/renderer/waitIdle=true --/app/hydraEngine/waitIdle=true"
-    )
     if args.mode == "robot":
         from isaacsim import SimulationApp
 
-        app = SimulationApp({"headless": not args.gui, "extra_args": settings.split()})
+        app = SimulationApp({"headless": not args.gui, "extra_args": _BASE_KIT_ARGS.split()})
     else:
         from isaaclab.app import AppLauncher
 
         from demo2eval.domain.contracts import SceneSpec, read_contract
 
         profile = read_contract(args.source, SceneSpec).render
-        options = {"headless": not args.gui, "enable_cameras": True, "kit_args": settings}
-        if profile:
-            options.update(
-                renderer=profile.renderer,
-                samples_per_pixel_per_frame=profile.samples_per_pixel,
-            )
-        launcher = AppLauncher(options)
+        options = _launcher_options(args.mode, args.output, profile, os.environ, gui=args.gui)
+        launcher = _launch(AppLauncher, options)
         app = launcher.app
     from demo2eval.simulation.progress import advance
 
@@ -59,9 +109,10 @@ def main():
         else:
             from demo2eval.simulation.native import execute
 
-            execute(app, args.mode, args.source.resolve(), args.output.resolve(), started)
+            execute(
+                app, args.mode, args.source.resolve(), args.output.resolve(), started, gui=args.gui
+            )
     except BaseException as error:
-        import sys
         import traceback
 
         traceback.print_exc()

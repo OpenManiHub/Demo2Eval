@@ -59,19 +59,41 @@ class AsyncEvaluation(Contract):
     contact_subjects: tuple[str, ...] = ()
     yam_station_profile: Path | None = None
     audit_native_timing: bool = False
+    simulation_max_realtime_factor: float | None = Field(
+        default=0.25, gt=0, le=1, allow_inf_nan=False
+    )
+    use_fabric: bool | None = None
+    compact_physx_buffers: bool = False
+    headless_exact: bool = False
+    unpaced_render: bool = False
+    fast_video_encoding: bool = False
+    shader_cache_dir: Path | None = None
     executor: dict = Field(default_factory=lambda: {"type": "direct"})
 
     @model_serializer(mode="wrap")
     def serialize_delays(self, handler):
         values = handler(self)
-        for name in ("camera_delay_frames", "command_delay_frames"):
+        for name in (
+            "camera_delay_frames",
+            "command_delay_frames",
+            "compact_physx_buffers",
+            "headless_exact",
+            "unpaced_render",
+            "fast_video_encoding",
+        ):
             if not getattr(self, name):
                 values.pop(name, None)
         if self.response_delay_s is None:
             values.pop("response_delay_s", None)
         if self.command_delay_s is None:
             values.pop("command_delay_s", None)
-        for name in ("yam_station_profile", "camera_delay_s", "manimux_source"):
+        for name in (
+            "yam_station_profile",
+            "camera_delay_s",
+            "manimux_source",
+            "use_fabric",
+            "shader_cache_dir",
+        ):
             if getattr(self, name) is None:
                 values.pop(name, None)
         if not self.camera_capture_phase_s:
@@ -80,6 +102,8 @@ class AsyncEvaluation(Contract):
             values.pop("response_timing", None)
         if not self.audit_native_timing:
             values.pop("audit_native_timing", None)
+        if self.simulation_max_realtime_factor == 0.25:
+            values.pop("simulation_max_realtime_factor", None)
         return values
 
     @model_validator(mode="after")
@@ -109,6 +133,10 @@ class AsyncEvaluation(Contract):
             or self.camera_capture_phase_s
         ):
             raise ValueError("Synchronous wait needs zero simulated delay and aligned cameras")
+        if not self.uses_native_timing and self.simulation_max_realtime_factor not in (None, 0.25):
+            raise ValueError("simulation_max_realtime_factor requires native timing")
+        if self.compact_physx_buffers and self.gpu_override == 0:
+            raise ValueError("compact_physx_buffers requires GPU PhysX (gpu_override != 0)")
         return self
 
     @property
@@ -300,11 +328,15 @@ def controller_configuration(
         "executor": deepcopy(settings.executor),
     }
     if settings.uses_native_timing:
-        config["robot"]["options"].update(
-            simulation_response_timing=settings.response_timing,
-            simulation_warmup_before_start=True,
-            simulation_max_realtime_factor=0.25,
-        )
+        native_options = {
+            "simulation_response_timing": settings.response_timing,
+            "simulation_warmup_before_start": True,
+        }
+        if settings.simulation_max_realtime_factor is not None:
+            native_options["simulation_max_realtime_factor"] = (
+                settings.simulation_max_realtime_factor
+            )
+        config["robot"]["options"].update(native_options)
     return config
 
 
@@ -631,8 +663,24 @@ def bind_preview(environment, binding, path: Path, interval_s: float):
 
 
 def evaluate(
-    app, cfg, runtime: Path, spec: SceneSpec, output: Path, *, settings, station, close_resources
+    app,
+    cfg,
+    runtime: Path,
+    spec: SceneSpec,
+    output: Path,
+    *,
+    settings,
+    station,
+    close_resources,
+    gui=False,
 ):
+    from demo2eval.simulation.acceleration import (
+        CompactPhysxBufferGuard,
+        apply_compact_physx_buffers,
+        disable_usd_physics_writeback,
+        fast_video_stream_writer,
+        resolve_worker_acceleration,
+    )
     from demo2eval.simulation.audit import PhysicsAudit
     from demo2eval.simulation.policy import LocalPolicyServer, read_policy
     from demo2eval.simulation.policy_timing import (
@@ -651,6 +699,7 @@ def evaluate(
     from async_server.server import AsyncSimServer
     from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
+    acceleration = resolve_worker_acceleration("evaluate", os.environ, settings=settings, gui=gui)
     endpoint = read_policy(Path(os.environ["DEMO2EVAL_POLICY_CONFIG"]))
     configured_hz = float(cfg.eval_cfg.observation.collect_freq)
     if endpoint.control_hz is None or not np.isclose(configured_hz, endpoint.control_hz):
@@ -694,6 +743,8 @@ def evaluate(
     previous_threads = None
     physics_interface = None
     previous_override = None
+    buffer_guard = None
+    restore_usd_writeback = None
     profiler = None
     if settings.profile_physics:
         import cProfile
@@ -708,12 +759,19 @@ def evaluate(
         model_url = server.url if server else endpoint.url
         if settings.gpu_override is not None:
             cfg.sim.gpu_override = settings.gpu_override
-        if settings.physics_threads is not None:
+        if settings.use_fabric is not None:
+            cfg.sim.use_fabric = settings.use_fabric
+        if settings.compact_physx_buffers:
+            if "physx" not in cfg.sim or cfg.sim.physx is None:
+                cfg.sim.physx = {}
+            apply_compact_physx_buffers(cfg.sim.physx)
+            buffer_guard = CompactPhysxBufferGuard()
+        if acceleration.physics_threads is not None:
             import carb.settings
 
             thread_settings = carb.settings.get_settings()
             previous_threads = thread_settings.get("/persistent/physics/numThreads")
-            thread_settings.set_int("/persistent/physics/numThreads", settings.physics_threads)
+            thread_settings.set_int("/persistent/physics/numThreads", acceleration.physics_threads)
         cfg.eval_cfg.update(
             {
                 "config_name": "demo2eval",
@@ -747,6 +805,8 @@ def evaluate(
             else:
                 original_step(render=render)
             performance["physics_step_s"] += time.monotonic() - begin
+            if buffer_guard is not None:
+                buffer_guard.check()
             if audit is not None:
                 physics_steps += 1
                 if physics_steps % every == 0:
@@ -863,7 +923,7 @@ def evaluate(
             )
 
         def reset_evidence():
-            nonlocal audit, contacts, physics_steps
+            nonlocal audit, contacts, physics_steps, restore_usd_writeback
             if audit is not None:
                 audit.close()
                 audit = None
@@ -903,6 +963,12 @@ def evaluate(
             audit = PhysicsAudit(environment)
             for name in performance:
                 performance[name] = 0.0
+            if buffer_guard is not None:
+                buffer_guard.reset()
+            if settings.use_fabric and bool(getattr(environment, "use_fabric", False)):
+                restore = disable_usd_physics_writeback()
+                if restore_usd_writeback is None:
+                    restore_usd_writeback = restore
 
         binding.runtime.add_reset_handler(reset_evidence)
         loop = SimulatorLoop(
@@ -965,7 +1031,10 @@ def evaluate(
 
             threading.Thread(target=watch, name="demo2eval-controller-owner", daemon=True).start()
 
-        with (output.parent / "async-controller.log").open("w") as log:
+        with (
+            fast_video_stream_writer(settings.fast_video_encoding and record_video),
+            (output.parent / "async-controller.log").open("w") as log,
+        ):
             loop.run_forever(on_started=start_controller)
         if process.returncode != 0:
             raise RuntimeError(
@@ -1094,7 +1163,7 @@ def evaluate(
             "inference_time_s": result["inference_time_s"],
             "performance": performance,
             "transport": result.get("transport"),
-            "physics_threads": settings.physics_threads,
+            "physics_threads": acceleration.physics_threads,
             "physics_execution": {
                 "device": str(environment.device),
                 "gpu_override": environment.physics_interface.get_overwrite_gpu_setting(),
@@ -1117,6 +1186,35 @@ def evaluate(
             else None,
             **evidence,
         }
+        if (
+            acceleration.headless_exact
+            or acceleration.unpaced_render
+            or acceleration.physics_threads != settings.physics_threads
+            or acceleration.shader_cache_dir is not None
+            or settings.use_fabric is not None
+            or settings.compact_physx_buffers
+            or settings.fast_video_encoding
+            or settings.simulation_max_realtime_factor != 0.25
+        ):
+            report["runtime_acceleration"] = {
+                "headless_exact": acceleration.headless_exact,
+                "unpaced_render": acceleration.unpaced_render,
+                "physics_threads": acceleration.physics_threads,
+                "shader_cache_dir": (
+                    str(acceleration.shader_cache_dir)
+                    if acceleration.shader_cache_dir is not None
+                    else None
+                ),
+                "use_fabric": bool(environment.use_fabric),
+                "usd_physics_writeback_disabled": restore_usd_writeback is not None,
+                "compact_physx_buffers": (
+                    buffer_guard.summary() if buffer_guard is not None else False
+                ),
+                "fast_video_encoding": bool(settings.fast_video_encoding and record_video),
+                "simulation_max_realtime_factor": (
+                    settings.simulation_max_realtime_factor if settings.uses_native_timing else None
+                ),
+            }
         if any(robot.gripper_limiter for robot in spec.robots):
             report["gripper_limiter"] = {
                 "update_hz": 1 / spec.physics_dt_s,
@@ -1178,6 +1276,8 @@ def evaluate(
             )
         if physics_interface is not None and previous_override is not None:
             closers.append(lambda: physics_interface.overwrite_gpu_setting(previous_override))
+        if restore_usd_writeback is not None:
+            closers.append(restore_usd_writeback)
         close_resources(closers, sys.exc_info()[1])
 
 

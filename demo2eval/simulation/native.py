@@ -54,7 +54,7 @@ def configuration(runtime: Path, spec: SceneSpec):
     )
 
 
-def execute(app, mode: str, source: Path, output: Path, started: float):
+def execute(app, mode: str, source: Path, output: Path, started: float, *, gui: bool = False):
     from demo2eval.simulation.progress import advance
 
     spec = read_contract(source, SceneSpec)
@@ -109,6 +109,7 @@ def execute(app, mode: str, source: Path, output: Path, started: float):
             settings=settings,
             station=station,
             close_resources=_close_resources,
+            gui=gui,
         )
         return
     server = None
