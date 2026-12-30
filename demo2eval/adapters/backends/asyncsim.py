@@ -133,6 +133,8 @@ class AsyncEvaluation(Contract):
             or self.camera_capture_phase_s
         ):
             raise ValueError("Synchronous wait needs zero simulated delay and aligned cameras")
+        if not self.uses_native_timing and self.simulation_max_realtime_factor not in (None, 0.25):
+            raise ValueError("simulation_max_realtime_factor requires native timing")
         if self.compact_physx_buffers and self.gpu_override == 0:
             raise ValueError("compact_physx_buffers requires GPU PhysX (gpu_override != 0)")
         return self
@@ -1209,7 +1211,9 @@ def evaluate(
                     buffer_guard.summary() if buffer_guard is not None else False
                 ),
                 "fast_video_encoding": bool(settings.fast_video_encoding and record_video),
-                "simulation_max_realtime_factor": settings.simulation_max_realtime_factor,
+                "simulation_max_realtime_factor": (
+                    settings.simulation_max_realtime_factor if settings.uses_native_timing else None
+                ),
             }
         if any(robot.gripper_limiter for robot in spec.robots):
             report["gripper_limiter"] = {

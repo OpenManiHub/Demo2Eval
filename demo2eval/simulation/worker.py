@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
+import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -52,6 +54,19 @@ def _launcher_options(
     return options
 
 
+def _launch(launcher, options):
+    # Isaac Lab splits kit_args on whitespace, including inside quoted paths.
+    args = shlex.split(options["kit_args"])
+    if args == options["kit_args"].split():
+        return launcher(options)
+    previous = sys.argv
+    try:
+        sys.argv = [*previous, *args]
+        return launcher({**options, "kit_args": ""})
+    finally:
+        sys.argv = previous
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -83,7 +98,7 @@ def main():
 
         profile = read_contract(args.source, SceneSpec).render
         options = _launcher_options(args.mode, args.output, profile, os.environ, gui=args.gui)
-        launcher = AppLauncher(options)
+        launcher = _launch(AppLauncher, options)
         app = launcher.app
     from demo2eval.simulation.progress import advance
 
@@ -98,7 +113,6 @@ def main():
                 app, args.mode, args.source.resolve(), args.output.resolve(), started, gui=args.gui
             )
     except BaseException as error:
-        import sys
         import traceback
 
         traceback.print_exc()

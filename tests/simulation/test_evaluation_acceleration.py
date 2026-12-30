@@ -26,7 +26,7 @@ from demo2eval.simulation.acceleration import (
     resolve_worker_acceleration,
     worker_acceleration_overrides,
 )
-from demo2eval.simulation.worker import _BASE_KIT_ARGS, _launcher_options
+from demo2eval.simulation.worker import _BASE_KIT_ARGS, _launch, _launcher_options
 
 
 def _fake_endpoint():
@@ -65,6 +65,7 @@ def test_async_evaluation_acceleration_options_roundtrip_and_validate(tmp_path):
     configured = AsyncEvaluation(
         source=tmp_path,
         controller_python=Path("python"),
+        response_timing="measured",
         simulation_max_realtime_factor=None,
         use_fabric=True,
         compact_physx_buffers=True,
@@ -95,6 +96,7 @@ def test_async_evaluation_acceleration_options_roundtrip_and_validate(tmp_path):
         source=tmp_path,
         controller_python=Path("python"),
         use_fabric=False,
+        response_timing="synchronous_wait",
         simulation_max_realtime_factor=1.0,
     )
     dumped_false = explicit_false.model_dump(mode="json")
@@ -104,6 +106,10 @@ def test_async_evaluation_acceleration_options_roundtrip_and_validate(tmp_path):
     assert reloaded_false.use_fabric is False
     assert reloaded_false.simulation_max_realtime_factor == 1.0
 
+    with pytest.raises(ValidationError, match="requires native timing"):
+        AsyncEvaluation(
+            source=tmp_path, controller_python=Path("python"), simulation_max_realtime_factor=0.5
+        )
     for bad_factor in (0.0, -0.5, 1.5, float("nan"), float("inf")):
         with pytest.raises(ValidationError):
             AsyncEvaluation(
@@ -312,12 +318,18 @@ def test_build_worker_kit_args_preserves_base_and_quotes_paths(tmp_path):
             shader_cache_dir=spaced_cache,
         ),
     )
-    tokens = shlex.split(rendered)
+
+    def launcher(options):
+        return sys.argv[len(previous) :] + options["kit_args"].split()
+
+    previous = sys.argv
+    tokens = _launch(launcher, {"kit_args": rendered})
+    assert sys.argv is previous
     assert tokens[:3] == shlex.split(_BASE_KIT_ARGS)
     assert "--/app/runLoops/main/rateLimitEnabled=false" in tokens
     assert "--/persistent/physics/numThreads=2" in tokens
     assert "--/app/settings/persistent=false" in tokens
-    assert f"--/rtx/driverShaderCachePath={spaced_cache.resolve()}" in tokens
+    assert f"--/rtx/shaderDb/driverShaderCachePath={spaced_cache.resolve()}" in tokens
 
 
 def test_prepare_headless_experience_resolves_bundled_kit_template(tmp_path):
@@ -399,7 +411,7 @@ def test_worker_launcher_options_default_and_accelerated(tmp_path):
     assert "--/app/runLoops/main/rateLimitEnabled=false" in tokens
     assert "--/persistent/physics/numThreads=2" in tokens
     assert "--/app/settings/persistent=false" in tokens
-    assert f"--/rtx/driverShaderCachePath={cache_dir.resolve()}" in tokens
+    assert f"--/rtx/shaderDb/driverShaderCachePath={cache_dir.resolve()}" in tokens
 
     gui_opts = _launcher_options(
         "evaluate",
@@ -423,6 +435,7 @@ def test_compact_physx_buffers_and_overflow_guard():
 
     def _stats(**overrides):
         values = {stat: 100 for _cap, stat in COMPACT_PHYSX_BUFFERS.values()}
+        values["gpu_mem_heap"] = COMPACT_PHYSX_HEAP_BYTES
         values.update(overrides)
         return SimpleNamespace(**values)
 
@@ -455,6 +468,9 @@ def test_compact_physx_buffers_and_overflow_guard():
     with pytest.raises(RuntimeError, match="gpu_max_rigid_patch_count"):
         overflow_guard.check()
 
+    with pytest.raises(RuntimeError, match="active GPU PhysX heap"):
+        CompactPhysxBufferGuard(stats_provider=lambda: _stats(gpu_mem_heap=0)).check()
+
     unavailable_guard = CompactPhysxBufferGuard(stats_provider=lambda: None)
     with pytest.raises(RuntimeError, match="unavailable"):
         unavailable_guard.check()
@@ -467,6 +483,9 @@ def test_disable_usd_physics_writeback_sets_and_restores():
 
         def get(self, key):
             return self.values.get(key)
+
+        def destroy_item(self, key):
+            del self.values[key]
 
         def set_bool(self, key, value):
             self.values[key] = bool(value)
@@ -481,7 +500,7 @@ def test_disable_usd_physics_writeback_sets_and_restores():
     restore_unset = disable_usd_physics_writeback(settings_provider=lambda: unset)
     assert unset.values == {"/physics/updateToUsd": False, "/physics/updateVelocitiesToUsd": False}
     restore_unset()
-    assert unset.values == {"/physics/updateToUsd": False, "/physics/updateVelocitiesToUsd": False}
+    assert unset.values == {}
 
 
 def test_fast_video_stream_writer_wraps_and_restores(tmp_path, monkeypatch):

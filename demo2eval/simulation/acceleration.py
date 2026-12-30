@@ -1,4 +1,4 @@
-"""Opt-in pixel- and physics-exact runtime accelerations for Isaac/AsyncSim evaluations.
+"""Opt-in runtime accelerations for Isaac/AsyncSim evaluations.
 
 Consolidates the RoboScope-Kit evaluation speedups as composable, strictly opt-in
 primitives so default evaluation behavior stays unchanged while high-throughput
@@ -143,7 +143,7 @@ def resolve_worker_acceleration(
         headless_exact=headless_exact,
         unpaced_render=unpaced_render,
         physics_threads=physics_threads,
-        shader_cache_dir=shader_cache_dir,
+        shader_cache_dir=shader_cache_dir.resolve() if shader_cache_dir is not None else None,
     )
 
 
@@ -157,7 +157,7 @@ def build_worker_kit_args(base_args: str, acceleration: WorkerAcceleration) -> s
         parts.append("--/app/settings/persistent=false")
     if acceleration.shader_cache_dir is not None:
         parts.append(
-            shlex.quote(f"--/rtx/driverShaderCachePath={acceleration.shader_cache_dir.resolve()}")
+            shlex.quote(f"--/rtx/shaderDb/driverShaderCachePath={acceleration.shader_cache_dir}")
         )
     return " ".join(parts)
 
@@ -252,6 +252,8 @@ class CompactPhysxBufferGuard:
 
     def check(self) -> None:
         stats = self._read_statistics()
+        if not stats.gpu_mem_heap:
+            raise RuntimeError("compact_physx_buffers requires an active GPU PhysX heap")
         self.checked_steps += 1
         for name, (capacity, statistic) in self.capacities.items():
             needed = int(getattr(stats, statistic))
@@ -291,7 +293,9 @@ def disable_usd_physics_writeback(
 
     def restore() -> None:
         for key, value in previous.items():
-            if isinstance(value, bool):
+            if value is None:
+                carb_settings.destroy_item(key)
+            else:
                 carb_settings.set_bool(key, value)
 
     return restore
