@@ -72,6 +72,14 @@ Check joint order and camera timestamps in `workbench/draft/intake.json`. Fill i
 
 ![Real and simulated success rates across five YAM tasks. Pearson r = 0.885 for sync and 0.932 for async.](docs/media/yam-agreement.png)
 
+### Which policy would you pick?
+
+For each [YAM task](https://openmanihub.github.io/Demo2Eval/#results), rank π0.5 and XR1 by success rate. **Async matched the hardware ranking on 5 of 5 tasks. Sync matched it on 4 of 5.**
+
+Coin insertion was the only reversal. On hardware, π0.5 succeeded in 6/30 trials and XR1 in 2/30. Sync favored XR1 (11% vs. 9%). Async favored π0.5 (10% vs. 7%). These are observed differences in a small sample.
+
+[![Compare how often other simulators pick the same policy as hardware](https://img.shields.io/badge/Sim%20vs.%20real-Compare%20studies-355BA7)](https://physicalysis.com/blog/can-you-trust-a-robot-simulator#how-often-each-simulator-picks-the-better-model "View the results on Physicalysis")
+
 ## Citation
 
 ```bibtex
